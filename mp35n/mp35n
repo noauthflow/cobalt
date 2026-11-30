@@ -131,8 +131,8 @@ def die(msg, code=1):
         print(f"{APP}: {msg}", file=sys.stderr)
     else:
         # launched from a desktop file: stderr goes nowhere, so surface the
-        # failure as a desktop notification
-        notify(msg)
+        # failure as a critical notification (window if no daemon runs)
+        alert(msg)
     sys.exit(code)
 
 
@@ -483,8 +483,14 @@ def systemctl_freezer(verb, unit):
 
 
 def proc_uid_match(pid, uid):
+    """True if pid is effectively running as uid. A setuid process you
+    started (sudo, su, pkexec) keeps your real uid but runs as root: you
+    cannot ptrace it or open its /proc fds, and freezing it would not stop
+    root anyway, so it is not one of "your" processes. Matching any of
+    real/effective/saved/fs made a running sudo block every key delivery."""
     try:
-        return str(uid) in read_proc_status(pid).get("Uid", [])
+        uids = read_proc_status(pid).get("Uid", [])  # real effective saved fs
+        return len(uids) > 1 and uids[1] == str(uid)
     except OSError:
         return False
 
@@ -742,6 +748,103 @@ def cookie_report():
                 counts = {"error": str(e)}
             report.append((str(db.relative_to(Path.home())), counts))
     return report
+
+
+UNPROTECTED_COOKIE_SQL = ("substr(encrypted_value, 1, 3) in (X'763130', X'763131') "  # v10, v11
+                          "or length(encrypted_value) = 0")                          # plain
+
+
+def chrome_has_feature(chrome):
+    """True if the Chrome binary still knows CHROME_FEATURE. When it does not,
+    the flag `35 run` passes is silently ignored and Chrome writes v10."""
+    import mmap
+    with open(chrome, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+        return mm.find(CHROME_FEATURE.encode()) != -1
+
+
+def unprotected_cookies():
+    """[(profile db, {tag: count})] for every profile holding anything but
+    v12 cookies (v10, v11, plain, or an unreadable DB)."""
+    return [(db, {k: n for k, n in c.items() if k != "v12"})
+            for db, c in cookie_report() if any(k != "v12" for k in c)]
+
+
+def launch_guard(chrome):
+    """None if Chrome may be launched; else why not."""
+    try:
+        has = chrome_has_feature(chrome)
+    except OSError as e:
+        return f"cannot inspect {chrome}: {e}"
+    if not has:
+        return (f"this Chrome no longer contains {CHROME_FEATURE}, so it would "
+                "write unprotected v10 cookies. Chrome changed how the portal key "
+                "works; mp35n needs updating before Chrome is safe to start.")
+    bad = unprotected_cookies()
+    if bad:
+        found = "; ".join(f"{db}: " + ", ".join(f"{k} {n}" for k, n in sorted(c.items()))
+                          for db, c in bad)
+        return (f"unprotected cookies found ({found}). Something made Chrome "
+                "write cookies without the portal key. Find out why (35 status, "
+                "journalctl --user -b | grep mp35n), then run "
+                "'35 wipe-unprotected' and start Chrome again.")
+    return None
+
+
+def cmd_wipe_v10(args):
+    """Delete every cookie Chrome stored without the portal key: v10 (public
+    'peanuts' key), v11 (legacy keyring key, which mp35n never serves) and
+    plain (unencrypted). `35 run` refuses to start Chrome while any exist;
+    affected sites will ask you to log in again and the new cookies are v12."""
+    import sqlite3
+    if chrome_running():
+        die("Chrome is running; quit it first (it holds the cookie DB and "
+            "would rewrite it)")
+    targets = []
+    for root in CHROME_PROFILE_ROOTS:
+        if root.is_dir():
+            targets += sorted(root.glob("*/Cookies"))
+    total = 0
+    found = []
+    for db in targets:
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+        try:
+            (n,) = con.execute(
+                f"select count(*) from cookies where {UNPROTECTED_COOKIE_SQL}").fetchone()
+            hosts = [h for (h,) in con.execute(
+                f"select distinct host_key from cookies where {UNPROTECTED_COOKIE_SQL} "
+                "order by host_key")]
+        finally:
+            con.close()
+        if n:
+            found.append((db, n, hosts))
+            total += n
+    if not total:
+        print(f"{APP}: no v10/v11/plain cookies; nothing to wipe")
+        return 0
+    for db, n, hosts in found:
+        print(f"{db.relative_to(Path.home())}: {n} cookie(s) on {len(hosts)} site(s)")
+        for h in hosts[:15]:
+            print(f"  {h}")
+        if len(hosts) > 15:
+            print(f"  ... and {len(hosts) - 15} more")
+    if "--yes" not in args and not ask_confirm(
+            f"Delete these {total} unprotected cookie(s)? You will be logged "
+            "out of those sites."):
+        print(f"{APP}: nothing deleted")
+        return 1
+    for db, n, _ in found:
+        con = sqlite3.connect(str(db))
+        try:
+            # secure_delete zeroes the freed pages, VACUUM rebuilds the file,
+            # so the old values are not left readable on disk.
+            con.execute("pragma secure_delete = on")
+            with con:
+                con.execute(f"delete from cookies where {UNPROTECTED_COOKIE_SQL}")
+            con.execute("vacuum")
+        finally:
+            con.close()
+        print(f"{APP}: wiped {n} cookie(s) from {db.relative_to(Path.home())}")
+    return 0
 
 
 CHROME_POLICY_DIRS = (Path("/etc/opt/chrome/policies/managed"),
@@ -1453,7 +1556,7 @@ def build_dbus_objects(bus, state, verifier):
                 errors = freezer.thaw()
                 state.delivering = False
                 if errors:
-                    notify("mp35n could not thaw: " + "; ".join(errors))
+                    notify("mp35n could not thaw: " + "; ".join(errors), critical=True)
                 return note
 
             try:
@@ -1612,7 +1715,7 @@ def cmd_daemon(args):
         state.name_owned, state.name_owner = False, who
         state.wipe()
         if was:
-            notify(name_squat_message(who))
+            notify(name_squat_message(who), critical=True)
 
     try:
         on_owner(bus.get_name_owner(SERVICE_NAME))
@@ -1818,9 +1921,20 @@ def cmd_status(args):
             color = "green" if k == "v12" else "red" if k in ("v10", "plain", "error") else "yellow"
             tags.append(paint(f"{k} {n}", color))
         status_row("cookies", "  ".join(tags) or paint("empty", "dim"), prof)
-        if counts.get("v10") or counts.get("plain"):
-            status_warn("v10/plain cookies use the public 'peanuts' key; launch via "
-                        "'35 run' and log in again to rewrite them as v12")
+        if any(k != "v12" for k in counts):
+            status_warn("non-v12 cookies are not protected by mp35n and '35 run' "
+                        "refuses to start Chrome; quit Chrome, run "
+                        "'35 wipe-unprotected', then log in again via '35 run'")
+
+    chrome = find_chrome()
+    if chrome:
+        try:
+            ok, note = chrome_has_feature(chrome), None
+        except OSError as e:
+            ok, note = False, f"cannot inspect: {e}"
+        status_row("feature", paint(CHROME_FEATURE, "green" if ok else "red"),
+                   "present in Chrome" if ok else note or
+                   "MISSING: Chrome would write v10; '35 run' refuses")
 
     print_chrome_policy_status()
     return 0 if not r["locked"] else 1
@@ -1849,14 +1963,39 @@ def cmd_unlock(args):
 # user interaction: terminal *and* GUI sessions
 # --------------------------------------------------------------------------
 
-def notify(msg):
+def notify(msg, critical=False, echo=True, low=False):
     """Show a message in whatever session we are in (stderr + desktop
-    notification). Harmless when no notification daemon is running."""
-    print(f"{APP}: {msg}", file=sys.stderr, flush=True)
+    notification via swaync or any org.freedesktop.Notifications daemon).
+    Critical ones stay on screen until dismissed. True if one was shown."""
+    if echo:
+        print(f"{APP}: {msg}", file=sys.stderr, flush=True)
+    argv = ["notify-send", "-a", APP]
+    if critical:
+        argv += ["-u", "critical"]
+    elif low:
+        argv += ["-u", "low"]
     try:
-        subprocess.run(["notify-send", "-a", APP, "mp35n", msg],
-                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                       stderr=subprocess.DEVNULL, timeout=5)
+        r = subprocess.run(argv + ["mp35n", msg],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=5)
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+def alert(msg):
+    """Show a failure the user must see: stderr on a terminal, otherwise a
+    critical notification (swaync keeps it until dismissed). Only when no
+    notification daemon accepts it, fall back to a GTK window, so a failure
+    is never silently lost."""
+    print(f"{APP}: {msg}", file=sys.stderr, flush=True)
+    if sys.stderr.isatty():
+        return
+    if notify(msg, critical=True, echo=False):
+        return
+    try:
+        if _gtk_ready():
+            _gtk_alert(msg)
     except Exception:
         pass
 
@@ -1873,149 +2012,219 @@ def _gtk_ready():
         return False
 
 
-def _bind_escape(win, action):
-    import gi
-    gi.require_version("Gtk", "4.0")
-    from gi.repository import Gtk, Gdk
+_GTK_CSS = """
+/* No hardcoded colours: everything comes from libadwaita's named colours,
+   so the user's ~/.config/gtk-4.0/gtk.css overrides (accent, bg, ...) and
+   light/dark preference apply here like in any libadwaita app. */
+window.mp35n { background: transparent; }
+.mp35n-pill {
+  min-width: 300px;
+  min-height: 40px;
+  padding: 0 16px;
+  border-radius: 9999px;
+  background: var(--view-bg-color);
+  border: 1px solid alpha(var(--view-fg-color), 0.12);   /* crisp hairline */
+  color: var(--view-fg-color);
+}
+.mp35n-pill.error { border-color: alpha(var(--error-color), 0.6); }
+.mp35n-pill entry {
+  background: none;
+  border: none;
+  outline: none;
+  box-shadow: none;
+  min-height: 0;
+  padding: 0;
+  color: var(--accent-color);
+  font-size: 11pt;
+}
+.mp35n-pill entry text {
+  caret-color: var(--accent-color);
+  transition: caret-color 60ms linear;   /* just takes the edge off */
+}
+.mp35n-pill.caret-off entry text { caret-color: transparent; }
+.mp35n-pill entry text selection { background: alpha(var(--accent-bg-color), 0.35); }
+.mp35n-pill entry text placeholder { color: alpha(var(--view-fg-color), 0.4); }
+.mp35n-pill.error entry text placeholder { color: var(--error-color); }
+/* fallback shake (no niri): the text wobbles inside the pill */
+@keyframes mp35n-shake {
+  0%   { transform: none; }
+  20%  { transform: translateX(-6px); }
+  40%  { transform: translateX(6px); }
+  60%  { transform: translateX(-4px); }
+  80%  { transform: translateX(2px); }
+  100% { transform: none; }
+}
+.mp35n-pill.shake entry { animation: mp35n-shake 300ms ease-out; }
+.mp35n-pill spinner, .mp35n-pill .spinner { color: alpha(var(--view-fg-color), 0.6); }
+"""
 
-    controller = Gtk.EventControllerKey()
 
-    def on_key(_controller, keyval, _keycode, _state):
-        if keyval == Gdk.KEY_Escape:
-            action()
-            return True
+def _niri_bin():
+    """Absolute path to a root-owned niri binary when running under niri,
+    else None. Never resolved via $PATH (we handle passwords)."""
+    if not os.environ.get("NIRI_SOCKET"):
+        return None
+    for d in ("/usr/bin", "/usr/local/bin"):
+        p = os.path.join(d, "niri")
+        if os.path.isfile(p) and trusted_path(p) is None:
+            return p
+    return None
+
+
+def _niri_shake_window(niri):
+    """Wobble this process's mp35n window via niri IPC (the compositor moves
+    it, so the focus ring and shadow shake too). Blocking; run in a thread.
+    Returns False if the window couldn't be found."""
+    try:
+        out = subprocess.run([niri, "msg", "-j", "windows"], capture_output=True,
+                             timeout=2, check=True).stdout
+        wid = next(w["id"] for w in json.loads(out)
+                   if w.get("pid") == os.getpid() and w.get("app_id") == APP)
+    except (OSError, subprocess.SubprocessError, ValueError, StopIteration,
+            KeyError, TypeError):
         return False
+    for dx in (+10, -20, +16, -12, +6):     # sums to 0: ends where it began
+        subprocess.run([niri, "msg", "action", "move-floating-window",
+                        "--id", str(wid), "-x", f"{dx:+d}"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       timeout=2)
+        time.sleep(0.045)
+    return True
 
-    controller.connect("key-pressed", on_key)
-    win.add_controller(controller)
 
+def _gtk_pill_prompt(placeholders, check):
+    """Minimal floating pill at the bottom centre of the screen: a password
+    field, nothing else. Enter submits, Esc cancels.
 
-def _gtk_shell(title, body_widget, header_widget):
-    """Shared Adwaita window: content plus a bottom header bar."""
+    placeholders: one placeholder per step (e.g. new + repeat).
+    check(values, done) is called on the UI thread with the list of entered
+    values once every step is filled; it must eventually call
+    done(ok, error_text, restart_step). Returns the values or None."""
     import gi
     gi.require_version("Gtk", "4.0")
     gi.require_version("Adw", "1")
-    from gi.repository import Gtk, Adw
+    from gi.repository import Gtk, Gdk, Adw, GLib
 
-    settings = Gtk.Settings.get_default()
-    if settings is not None and settings.find_property("gtk-cursor-blink"):
-        settings.set_property("gtk-cursor-blink", False)
+    Adw.init()
+    provider = Gtk.CssProvider()
+    provider.load_from_string(_GTK_CSS)
+    Gtk.StyleContext.add_provider_for_display(
+        Gdk.Display.get_default(), provider,
+        Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
 
-    win = Adw.Window()
-    win.set_title(title)
-    win.set_modal(True)
-    win.set_resizable(False)
-    win.set_default_size(420, -1)
-
-    clamp = Adw.Clamp()
-    clamp.set_maximum_size(420)
-    clamp.set_child(body_widget)
-
-    toolbar = Adw.ToolbarView()
-    toolbar.add_bottom_bar(header_widget)
-    toolbar.set_content(clamp)
-    win.set_content(toolbar)
-    return win
-
-
-def _gtk_unlock(verify):
-    """Native GTK4/libadwaita unlock dialog. It stays open on a wrong
-    password, shows the daemon error inline, and runs the daemon call off
-    the UI thread. Returns (ok, error)."""
-    import threading
-    import gi
-    gi.require_version("Gtk", "4.0")
-    gi.require_version("Adw", "1")
-    from gi.repository import Gtk, Adw, GLib
-
-    result = {"ok": False, "error": None}
-    state = {"busy": False, "closed": False}
+    state = {"step": 0, "values": [], "busy": False, "closed": False,
+             "result": None}
     loop = GLib.MainLoop()
 
-    body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
-    body.set_margin_top(24)
-    body.set_margin_bottom(24)
-    body.set_margin_start(24)
-    body.set_margin_end(24)
+    # A normal toplevel, so the compositor manages it like any window (focus,
+    # focus ring, alt-tab). The window is exactly the pill; placement (e.g.
+    # floating, bottom centre) is the compositor's job, matched on app-id
+    # "mp35n".
+    GLib.set_prgname(APP)
+    win = Gtk.Window()
+    win.set_title(APP)
+    win.set_decorated(False)
+    win.set_resizable(False)
+    win.add_css_class("mp35n")
 
-    phrase_label = Gtk.Label(label=vault_phrase())
-    phrase_label.add_css_class("title-1")
-    phrase_label.set_halign(Gtk.Align.START)
-    phrase_label.set_selectable(False)
-    body.append(phrase_label)
-
-    hint = Gtk.Label(label="Check the phrase before typing your master password.")
-    hint.add_css_class("dim-label")
-    hint.set_halign(Gtk.Align.START)
-    hint.set_wrap(True)
-    hint.set_xalign(0)
-    body.append(hint)
+    pill = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+    pill.add_css_class("mp35n-pill")
 
     entry = Gtk.PasswordEntry()
     entry.set_show_peek_icon(False)
-    entry.set_property("placeholder-text", "Master password")
+    entry.get_delegate().set_invisible_char("*")
     entry.set_hexpand(True)
-    body.append(entry)
+    entry.set_valign(Gtk.Align.CENTER)
+    pill.append(entry)
 
-    error_revealer = Gtk.Revealer()
-    error_revealer.set_transition_type(Gtk.RevealerTransitionType.SLIDE_DOWN)
-    error_label = Gtk.Label()
-    error_label.set_halign(Gtk.Align.START)
-    error_label.set_wrap(True)
-    error_label.set_xalign(0)
-    error_revealer.set_child(error_label)
-    body.append(error_revealer)
+    spinner = Adw.Spinner()
+    spinner.set_visible(False)
+    spinner.set_margin_start(10)
+    pill.append(spinner)
 
-    status = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-    status.set_visible(False)
-    spinner = Gtk.Spinner()
-    status_label = Gtk.Label()
-    status_label.add_css_class("dim-label")
-    status.append(spinner)
-    status.append(status_label)
-    body.append(status)
+    win.set_child(pill)
 
-    header = Adw.HeaderBar()
-    header.set_show_start_title_buttons(False)
-    header.set_show_end_title_buttons(False)
-    header.set_title_widget(Gtk.Box())
-    cancel_btn = Gtk.Button(label="Cancel")
-    unlock_btn = Gtk.Button(label="Unlock")
-    unlock_btn.add_css_class("suggested-action")
-    header.pack_start(cancel_btn)
-    header.pack_end(unlock_btn)
-    win = _gtk_shell(APP, body, header)
-    win.set_default_widget(unlock_btn)
+    # GTK 4's own caret blink is a slow fade with an even on/off split and
+    # stops after 10 s idle. Drive it ourselves instead: visible a bit
+    # longer than hidden (reads as more natural), a near-instant edge (CSS
+    # transition above), and it keeps blinking as long as the prompt is up.
+    BLINK_ON_MS, BLINK_OFF_MS = 600, 400
+    Gtk.Settings.get_default().props.gtk_cursor_blink = False
+    blink = {"src": 0}
+
+    def blink_tick():
+        if pill.has_css_class("caret-off"):
+            pill.remove_css_class("caret-off")
+            wait = BLINK_ON_MS
+        else:
+            pill.add_css_class("caret-off")
+            wait = BLINK_OFF_MS
+        blink["src"] = GLib.timeout_add(wait, blink_tick)
+        return False
+
+    def blink_stop():
+        if blink["src"]:
+            GLib.source_remove(blink["src"])
+            blink["src"] = 0
+        pill.remove_css_class("caret-off")
+
+    def blink_restart(*_):
+        """Show the caret now and hold it for a full on-period."""
+        blink_stop()
+        blink["src"] = GLib.timeout_add(BLINK_ON_MS, blink_tick)
+
+    def set_placeholder(text):
+        entry.set_property("placeholder-text", text)
+
+    def set_step(i):
+        state["step"] = i
+        del state["values"][i:]
+        set_placeholder(placeholders[i])
 
     def clear_error(*_):
-        error_revealer.set_reveal_child(False)
+        if pill.has_css_class("error"):
+            pill.remove_css_class("error")
+            set_placeholder(placeholders[state["step"]])
 
-    def show_error(text):
-        error_label.set_markup(
-            "<span foreground='#e01b24'>"
-            + GLib.markup_escape_text(text)
-            + "</span>")
-        error_revealer.set_reveal_child(True)
+    niri = _niri_bin()
 
-    entry.connect("changed", clear_error)
+    def shake():
+        if niri is not None:
+            import threading
+            threading.Thread(target=_niri_shake_window, args=(niri,),
+                             daemon=True).start()
+            return
+        pill.remove_css_class("shake")
+        pill.add_css_class("shake")
+        GLib.timeout_add(320, lambda: pill.remove_css_class("shake") or False)
 
-    def finish(ok, why):
+    def fail(text):
+        entry.set_text("")
+        pill.add_css_class("error")
+        set_placeholder(text)
+        shake()
+        entry.grab_focus()
+
+    def close(values):
+        if state["closed"]:
+            return
+        blink_stop()
+        state["closed"] = True
+        state["result"] = values
+        win.destroy()
+        loop.quit()
+
+    def done(ok, why=None, restart=0):
         if state["closed"]:
             return False
         state["busy"] = False
-        spinner.stop()
-        status.set_visible(False)
-        status_label.set_text("")
-        unlock_btn.set_sensitive(True)
+        spinner.set_visible(False)
         entry.set_sensitive(True)
         if ok:
-            result["ok"] = True
-            state["closed"] = True
-            win.destroy()
-            loop.quit()
+            close(list(state["values"]))
         else:
-            show_error(why or "unlock failed")
-            entry.grab_focus()
+            set_step(restart)
+            fail(why or "Try again")
         return False
 
     def submit(*_):
@@ -2023,47 +2232,72 @@ def _gtk_unlock(verify):
             return
         pw = entry.get_text()
         if not pw:
-            show_error("Enter the master password.")
+            fail("Type your password")
             return
         entry.set_text("")
         clear_error()
+        state["values"].append(pw)
+        if state["step"] + 1 < len(placeholders):
+            set_step(state["step"] + 1)
+            return
         state["busy"] = True
-        unlock_btn.set_sensitive(False)
         entry.set_sensitive(False)
-        status.set_visible(True)
-        spinner.start()
-        status_label.set_text("Unlocking…")
-
-        def worker():
-            try:
-                ok, why = verify(pw)
-            except Exception as e:
-                ok, why = False, str(e)
-            GLib.idle_add(finish, ok, why)
-
-        threading.Thread(target=worker, daemon=True).start()
+        spinner.set_visible(True)
+        check(list(state["values"]), done)
 
     def cancel(*_):
-        if state["closed"]:
-            return
-        state["closed"] = True
-        result["error"] = "cancelled"
-        win.destroy()
-        loop.quit()
+        close(None)
 
-    def on_close(*_):
-        cancel()
-        return True
+    def on_key(_c, keyval, _code, _mods):
+        if keyval == Gdk.KEY_Escape:
+            cancel()
+            return True
+        return False
 
+    keys = Gtk.EventControllerKey()
+    keys.connect("key-pressed", on_key)
+    win.add_controller(keys)
+    entry.connect("changed", clear_error)
+    entry.connect("changed", blink_restart)
     entry.connect("activate", submit)
-    cancel_btn.connect("clicked", cancel)
-    unlock_btn.connect("clicked", submit)
-    win.connect("close-request", on_close)
-    _bind_escape(win, cancel)
+    win.connect("close-request", lambda *_: cancel() or True)
+
+    set_step(0)
+    def on_active(*_):
+        # Focus set before the compositor activates the surface leaves the
+        # caret hidden until the first keypress; re-grab once we're active.
+        if win.is_active() and not state["closed"]:
+            win.set_focus(None)     # a real focus-in makes GTK show the caret
+            entry.grab_focus()
+            blink_restart()
+
+    win.connect("notify::is-active", on_active)
     win.present()
     entry.grab_focus()
+    blink_restart()
     loop.run()
-    return result["ok"], result["error"]
+    return state["result"]
+
+
+def _gtk_unlock(verify):
+    """Unlock pill. Stays open on a wrong password and runs the daemon call
+    off the UI thread. Returns (ok, error)."""
+    import threading
+    from gi.repository import GLib
+
+    def check(values, done):
+        def worker():
+            try:
+                ok, why = verify(values[0])
+            except Exception as e:
+                ok, why = False, str(e)
+            GLib.idle_add(done, ok, why)
+        threading.Thread(target=worker, daemon=True).start()
+
+    values = _gtk_pill_prompt(["Master password"], check)
+    if values is None:
+        return False, "cancelled"
+    return True, None
 
 
 def _gtk_confirm(message, default):
@@ -2096,108 +2330,34 @@ def _gtk_confirm(message, default):
     return result["yes"]
 
 
-def _gtk_new_password():
-    """Create-vault password dialog. Returns the password or None."""
+def _gtk_alert(message):
     import gi
     gi.require_version("Gtk", "4.0")
     gi.require_version("Adw", "1")
-    from gi.repository import Gtk, Adw, GLib
+    from gi.repository import Adw, GLib
 
-    result = {"pw": None}
+    dlg = Adw.AlertDialog()
+    dlg.set_heading(APP)
+    dlg.set_body(message)
+    dlg.add_response("ok", "OK")
+    dlg.set_default_response("ok")
+    dlg.set_close_response("ok")
     loop = GLib.MainLoop()
-
-    body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
-    body.set_margin_top(24)
-    body.set_margin_bottom(24)
-    body.set_margin_start(24)
-    body.set_margin_end(24)
-
-    title = Gtk.Label(label="Create cookie vault")
-    title.add_css_class("title-2")
-    title.set_halign(Gtk.Align.START)
-    body.append(title)
-
-    hint = Gtk.Label(label="This password unlocks the vault. There is no recovery.")
-    hint.add_css_class("dim-label")
-    hint.set_halign(Gtk.Align.START)
-    hint.set_wrap(True)
-    hint.set_xalign(0)
-    body.append(hint)
-
-    pw1 = Gtk.PasswordEntry()
-    pw1.set_show_peek_icon(False)
-    pw1.set_property("placeholder-text", "New master password")
-    body.append(pw1)
-
-    pw2 = Gtk.PasswordEntry()
-    pw2.set_show_peek_icon(False)
-    pw2.set_property("placeholder-text", "Repeat")
-    body.append(pw2)
-
-    error_revealer = Gtk.Revealer()
-    error_revealer.set_transition_type(Gtk.RevealerTransitionType.SLIDE_DOWN)
-    error_label = Gtk.Label()
-    error_label.set_halign(Gtk.Align.START)
-    error_label.set_wrap(True)
-    error_label.set_xalign(0)
-    error_revealer.set_child(error_label)
-    body.append(error_revealer)
-
-    header = Adw.HeaderBar()
-    header.set_show_start_title_buttons(False)
-    header.set_show_end_title_buttons(False)
-    header.set_title_widget(Gtk.Box())
-    cancel_btn = Gtk.Button(label="Cancel")
-    create_btn = Gtk.Button(label="Create vault")
-    create_btn.add_css_class("suggested-action")
-    header.pack_start(cancel_btn)
-    header.pack_end(create_btn)
-    win = _gtk_shell(APP, body, header)
-    win.set_default_widget(create_btn)
-
-    def show_error(text):
-        error_label.set_markup(
-            "<span foreground='#e01b24'>"
-            + GLib.markup_escape_text(text)
-            + "</span>")
-        error_revealer.set_reveal_child(True)
-
-    def submit(*_):
-        a = pw1.get_text()
-        b = pw2.get_text()
-        if not a:
-            show_error("Enter a master password.")
-            return
-        if a != b:
-            show_error("Passwords do not match.")
-            pw2.set_text("")
-            pw2.grab_focus()
-            return
-        pw1.set_text("")
-        pw2.set_text("")
-        result["pw"] = a
-        win.destroy()
-        loop.quit()
-
-    def cancel(*_):
-        win.destroy()
-        loop.quit()
-
-    def on_close(*_):
-        cancel()
-        return True
-
-    pw1.connect("changed", lambda *_: error_revealer.set_reveal_child(False))
-    pw2.connect("changed", lambda *_: error_revealer.set_reveal_child(False))
-    pw2.connect("activate", submit)
-    cancel_btn.connect("clicked", cancel)
-    create_btn.connect("clicked", submit)
-    win.connect("close-request", on_close)
-    _bind_escape(win, cancel)
-    win.present()
-    pw1.grab_focus()
+    dlg.choose(None, None, lambda *_: loop.quit())
     loop.run()
-    return result["pw"]
+
+
+def _gtk_new_password():
+    """Create-vault pill: new password, then repeat. Returns it or None."""
+    def check(values, done):
+        if values[0] != values[1]:
+            done(False, "Didn't match, start over", 0)
+        else:
+            done(True)
+
+    values = _gtk_pill_prompt(["New master password", "Repeat password"],
+                              check)
+    return values[0] if values else None
 
 
 def ask_confirm(message, default=False):
@@ -2324,7 +2484,8 @@ def cmd_run(args):
         die(f"{why}; not starting chrome")
     env, removed = chrome_env(os.environ)
     if removed:
-        notify("removed from Chrome's environment: " + ", ".join(sorted(removed)))
+        print(f"{APP}: removed from Chrome's environment: " + ", ".join(sorted(removed)),
+              file=sys.stderr, flush=True)
 
     if not VAULT_PATH.exists():
         os.execve(chrome, argv, env)  # nothing to protect
@@ -2333,6 +2494,10 @@ def cmd_run(args):
         # The running browser already has its key; this process only hands
         # the URL/window request to it and exits. No unlock needed.
         os.execve(chrome, argv, env)
+
+    why = launch_guard(chrome)
+    if why:
+        die(f"not starting Chrome: {why}")
 
     require_daemon()
     st = daemon_call({"cmd": "status"}) or {}
@@ -2352,6 +2517,10 @@ def cmd_run(args):
         return bool(ur.get("ok")), ur.get("error", "unlock failed")
 
     ok, why = prompt_unlock(verify)
+    if not ok and why in ("cancelled", "no password entered"):
+        # You dismissed the prompt yourself: nothing to report.
+        daemon_call({"cmd": "lock"})
+        return 1
     if not ok or not token.get("t"):
         die(f"{why or 'unlock failed'}; not starting chrome")
 
@@ -2411,25 +2580,30 @@ def cmd_run(args):
                 # Someone else asked during our window. They got nothing;
                 # keep waiting for Chrome, but tell the user.
                 seen_foreign = ld
-                notify(f"BLOCKED a key request that was not Chrome: {ld.get('where')}")
+                notify(f"BLOCKED a key request that was not Chrome: {ld.get('where')}",
+                       critical=True)
         if proc.poll() is not None:
             break  # existing instance took over, or a --version-style call
         time.sleep(0.2)
 
     if delivered:
         daemon_call({"cmd": "lock"})
-        notify("key delivered to verified Chrome; vault locked again")
+        print(f"{APP}: key delivered to verified Chrome; vault locked again",
+              file=sys.stderr, flush=True)
     elif refused:
+        # Kill it, like the failed-verification path: left running keyless,
+        # Chrome cannot read any v12 cookie and every site logs you out.
+        proc.kill()
         daemon_call({"cmd": "lock"})
-        notify(f"PORTAL REFUSED ({refused}). Chrome is writing UNPROTECTED v10 "
-               "cookies. Quit Chrome and check 'journalctl -u mp35n'.")
+        alert(f"PORTAL REFUSED ({refused}). Stopped Chrome before it touched "
+              "your cookies; fix that and run it again.")
     elif proc.poll() is not None:
         daemon_call({"cmd": "lock"})  # exited without asking for the key
     else:
         # Chrome is running but never asked for the key. Locking now would
         # silently push it to v10 and destroy cookies, so stay unlocked.
-        notify("key NOT confirmed delivered - vault stays UNLOCKED. "
-               "run '35 lock' once chrome is up")
+        alert("key NOT confirmed delivered - vault stays UNLOCKED. "
+              "run '35 lock' once chrome is up")
     return 0
 
 
@@ -2459,6 +2633,9 @@ HELP = """\
   lock                   forget the key now
   unlock                 unlock without starting Chrome (testing)
   init [--force]         create a new vault
+  wipe-unprotected [--yes]
+                         delete v10/v11/plain cookies (run refuses while any
+                         exist); Chrome must be closed. alias: wipe-v10
 
   help, -h               show this
 """
@@ -2489,6 +2666,8 @@ def main(argv):
         "run": cmd_run,
         "status": cmd_status,
         "init": cmd_init,
+        "wipe-unprotected": cmd_wipe_v10,
+        "wipe-v10": cmd_wipe_v10,
         "daemon": cmd_daemon,
     }
     fn = table.get(cmd)
