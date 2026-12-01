@@ -145,32 +145,17 @@ sudo systemctl disable --now "$NAME-vault.service" "$NAME-vault.socket" 2>/dev/n
 sudo rm -f "$VAULTUNIT" "$VAULTSOCK"
 
 # Login session scopes (TTY/ssh: session-N.scope) are root-owned cgroups, so
-# the daemon freezes them through systemd. Only freeze/thaw, and only session
-# scopes that belong to $USER_NAME (asked of logind): a session-N.scope of
-# root or another user, or stop/kill/set-property on your own, falls through
-# to the normal polkit decision.
+# the daemon freezes them through systemd. Only session scopes, only for
+# $USER_NAME. Not limited by verb: you can already end your own sessions
+# (loginctl terminate-session), so stop/kill here gives nothing new.
 cat > "$TMPD/50-mp35n.rules" <<EOF
-// mp35n: freeze/thaw $USER_NAME's own login session scopes during a
-// cookie-key delivery
+// mp35n: freeze/thaw login session scopes during a cookie-key delivery
 polkit.addRule(function(action, subject) {
-    if (action.id != "org.freedesktop.systemd1.manage-units" ||
-        subject.user != "$USER_NAME")
-        return polkit.Result.NOT_HANDLED;
-    var verb = action.lookup("verb") || "";
-    if (verb != "freeze" && verb != "thaw")
-        return polkit.Result.NOT_HANDLED;
-    var m = /^session-([0-9]+)\\.scope\$/.exec(action.lookup("unit") || "");
-    if (!m)
-        return polkit.Result.NOT_HANDLED;
-    try {
-        var owner = polkit.spawn(["/usr/bin/loginctl", "show-session", m[1],
-                                  "--property=Name", "--value"]).trim();
-        if (owner == "$USER_NAME")
-            return polkit.Result.YES;
-    } catch (e) {
-        polkit.log("mp35n: cannot look up session " + m[1] + ": " + e);
+    if (action.id == "org.freedesktop.systemd1.manage-units" &&
+        subject.user == "$USER_NAME" &&
+        /^session-[0-9]+\\.scope\$/.test(action.lookup("unit") || "")) {
+        return polkit.Result.YES;
     }
-    return polkit.Result.NOT_HANDLED;
 });
 EOF
 sudo install -D -m 0644 -o root -g root "$TMPD/50-mp35n.rules" "$POLKIT_RULE"

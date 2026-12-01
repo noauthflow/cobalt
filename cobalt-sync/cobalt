@@ -1324,7 +1324,7 @@ def linux_install_copies(copies):
         new = dest + ".new"
         run("sudo", "rm", "-rf", new)
         run("sudo", "install", "-d", "-m", "0755", "-o", "root", "-g", "root", new)
-        tar = subprocess.Popen(["tar", "-C", src, "-h", "--exclude=.git", "-cf", "-", "."],
+        tar = subprocess.Popen(["tar", "-C", src, "-h", "--exclude=.git", "--exclude=./_metadata", "-cf", "-", "."],
                                stdout=subprocess.PIPE)
         try:
             run("sudo", "tar", "-C", new, "--no-same-owner", "--no-same-permissions", "-xf", "-",
