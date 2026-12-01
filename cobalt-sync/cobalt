@@ -27,15 +27,15 @@ DEFAULT_SEED = "#C7B8E8"  # `cobalt seed` with no color — the purple
 def _color_ok(stream):
     return stream.isatty() and not os.environ.get("NO_COLOR")
 
-def paint(text, *styles):
-    if not styles or not _color_ok(sys.stdout):
+def paint(text, *styles, stream=None):
+    if not styles or not _color_ok(stream or sys.stdout):
         return text
-    codes = {"bold": "1", "dim": "2", "red": "31", "green": "32", "yellow": "33", "cyan": "36"}
+    # dim is bright black, not SGR 2: faint renders unevenly across terminals
+    codes = {"bold": "1", "dim": "90", "red": "31", "green": "32", "yellow": "33", "cyan": "36"}
     return "\033[" + ";".join(codes[s] for s in styles) + "m" + text + "\033[0m"
 
 def die(msg):
-    tag = "\033[31;1merror\033[0m" if _color_ok(sys.stderr) else "error"
-    sys.exit(f"{tag}: {msg}")
+    sys.exit(f"{paint('error', 'red', 'bold', stream=sys.stderr)}: {msg}")
 
 def tilde(path):
     home = os.path.expanduser("~")
@@ -779,8 +779,8 @@ def cmd_pull(args):
         engines = pull_engines_ff(p)
 
     kept = 0
-    if os.path.exists(args.out or DEFAULT_CONFIG) and not args.out:
-        _, cfg_engines = parse_config(args.out or DEFAULT_CONFIG)
+    if os.path.exists(args.config) and not args.out:
+        _, cfg_engines = parse_config(args.config)
         have = {e["keyword"] for e in engines}
         for e in cfg_engines:
             if e["keyword"] not in have:
@@ -800,8 +800,8 @@ def cmd_pull(args):
     if engines:
         lines += ["", "# ── search engines (omnibox) ──"]
         lines += [engine_line(e) for e in engines]
-    out = args.out or DEFAULT_CONFIG
-    os.makedirs(os.path.dirname(out), exist_ok=True)
+    out = args.out or args.config
+    os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
     with open(out, "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
     summary = f"{len(tree)} bar items · {len(engines)} engines"
@@ -1125,6 +1125,7 @@ def env_bool(env, key):
     die(f"{key}={v!r}: use yes or no")
 
 def policy_browsers(names, env, target_os):
+    explicit = bool(names)
     names = names or env.get("BROWSERS", "chrome").replace(",", " ").split()
     out = []
     for b in names:
@@ -1133,7 +1134,11 @@ def policy_browsers(names, env, target_os):
         if b not in POLICY_TARGETS:
             die(f"{b}: not supported ({', '.join(POLICY_TARGETS)})")
         if target_os == "linux" and not POLICY_TARGETS[b][1]:
-            die(f"{b}: Linux policy path unknown")
+            if explicit:
+                die(f"{b}: where it reads policy on Linux isn't known yet")
+            print(paint(f"skipping {b} from BROWSERS=: where it reads policy on Linux "
+                        "isn't known yet", "yellow"), file=sys.stderr)
+            continue
         if b not in out:
             out.append(b)
     if not out:
@@ -1478,7 +1483,7 @@ def blocking_line(pol):
             items.append(paint("✗ " + label, "red"))
         else:
             items.append(paint("· " + label, "dim"))
-    return "  ".join(items)
+    return paint("blocks ", "dim") + "  ".join(items)
 
 def print_rows(rows, ind="    "):
     """rows: (mark, color, name, detail, detail_color)"""
@@ -1566,9 +1571,118 @@ def policy_status(args):
         if files:
             print(f"    {blocking_line(pol)}")
 
+def untrusted_reason(path):
+    """None if path, its parents and everything under it are root-owned, not
+    group/world-writable and free of symlinks; else why not. An unpacked
+    extension's ID comes from its folder path, so whoever can write that
+    folder decides what the ID runs."""
+    import stat
+    if not path:
+        return "no path"
+    if not os.path.isdir(path):
+        return "missing"
+    parts = os.path.abspath(path).split(os.sep)
+    for i in range(1, len(parts) + 1):
+        p = os.sep.join(parts[:i]) or os.sep
+        st = os.lstat(p)
+        if stat.S_ISLNK(st.st_mode):
+            return f"{tilde(p)} is a symlink"
+        if st.st_uid != 0:
+            return f"{tilde(p)} is not root-owned"
+        if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH) and not st.st_mode & stat.S_ISVTX:
+            return f"{tilde(p)} is group/world-writable"
+    for top, dirs, files in os.walk(path, followlinks=False):
+        for n in dirs + files:
+            p = os.path.join(top, n)
+            st = os.lstat(p)
+            if stat.S_ISLNK(st.st_mode):
+                return f"{tilde(p)} is a symlink"
+            if st.st_uid != 0:
+                return f"{tilde(p)} is not root-owned"
+            if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+                return f"{tilde(p)} is group/world-writable"
+    return None
+
+def policy_prune(args):
+    """Drop unpacked extensions that load from folders not root-owned through
+    and through, straight from each profile's (Secure) Preferences. Doesn't
+    need the policy config: it's for when the browser won't start."""
+    import glob
+    roots = browser_roots()
+    names = args.browsers or [b for b in roots if b not in FIREFOX_FAMILY]
+    for b in names:
+        if b in FIREFOX_FAMILY or b not in roots:
+            die(f"{b}: not a Chromium-family browser ({', '.join(r for r in roots if r not in FIREFOX_FAMILY)})")
+    total = 0
+    for b in names:
+        base = roots[b]
+        if not os.path.isdir(base):
+            if args.browsers:
+                print(f"{paint(b.ljust(9), 'bold')}{paint('not installed', 'dim')}")
+            continue
+        files = sorted(glob.glob(base + "/*/Preferences") + glob.glob(base + "/*/Secure Preferences"))
+        plan = []   # (file, prefs, [(id, name, path, why)])
+        for f in files:
+            try:
+                with open(f, encoding="utf-8") as fh:
+                    prefs = json.load(fh)
+            except Exception:
+                continue
+            settings = prefs.get("extensions", {}).get("settings", {})
+            bad = []
+            for eid, v in settings.items():
+                if not isinstance(v, dict) or v.get("location") != 4:
+                    continue
+                path = v.get("path") or ""
+                why = untrusted_reason(os.path.realpath(path) if path else "")
+                if why:
+                    name = (v.get("manifest") or {}).get("name") or os.path.basename(path) or eid
+                    bad.append((eid, name, path, why))
+            if bad:
+                plan.append((f, prefs, bad))
+        if not plan:
+            if args.browsers:
+                print(f"{paint(b.ljust(9), 'bold')}{paint('nothing to remove', 'dim')}")
+            continue
+        running = browser_running(base)
+        if running and not args.dry:
+            die(f"{b} is running ({running} in {tilde(base)}); quit it first, it would "
+                "write the extensions back")
+        print(f"{paint(b.ljust(9), 'bold')}"
+              f"{paint('would remove' if args.dry else 'removed', 'yellow', 'bold')}")
+        for f, prefs, bad in plan:
+            profile = os.path.basename(os.path.dirname(f))
+            for eid, name, path, why in bad:
+                print(f"    {paint('✗', 'red')} {name}  {paint(f'{profile} · {tilde(path)} · {why}', 'dim')}")
+            total += len(bad)
+            if args.dry:
+                continue
+            ext = prefs["extensions"]
+            macs = prefs.get("protection", {}).get("macs", {}).get("extensions", {}).get("settings", {})
+            for eid, *_ in bad:
+                ext["settings"].pop(eid, None)
+                if isinstance(macs, dict):
+                    macs.pop(eid, None)
+                if isinstance(ext.get("pinned_extensions"), list):
+                    ext["pinned_extensions"] = [x for x in ext["pinned_extensions"] if x != eid]
+            backup = f + ".cobalt-bak"
+            shutil.copy2(f, backup)
+            tmp = f + ".cobalt-tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(prefs, fh, separators=(",", ":"))
+            os.replace(tmp, f)
+            print(f"    {paint('backup', 'dim')} {tilde(backup)}")
+    if not total:
+        print("no unpacked extensions load from folders you can write")
+    elif not args.dry:
+        print(f"\nload them again from root-owned copies: {paint('cobalt policy apply', 'cyan')}, "
+              f"then {paint('cobalt policy dev', 'cyan')} and Load unpacked from {EXT_COPY_ROOT}")
+
 def cmd_policy(args):
     if args.action == "status":
         return policy_status(args)
+    if args.action == "prune":
+        return policy_prune(args)
     target_os = args.os or host_os()
     if args.os and not (args.action == "apply" and args.dry):
         die("--os only works with `apply --dry`")
@@ -1630,97 +1744,328 @@ def cmd_policy(args):
         print(f"{paint('locked', 'green', 'bold')}  {', '.join(browsers)}")
         install(locked, browsers)
 
-class HelpFormatter(argparse.RawDescriptionHelpFormatter):
-    def __init__(self, prog):
-        super().__init__(prog, max_help_position=26,
-                         width=min(100, shutil.get_terminal_size().columns))
+# ── help pages ──────────────────────────────────────────────────────────────
+# Each page: title line, a paragraph, then sections of (left, right) rows or
+# plain text. Rows are aligned per section and the right side wraps.
 
-def subcommand(sub, name, usage, description, aliases=()):
-    p = sub.add_parser(name, aliases=list(aliases), usage=usage, description=description,
-                       formatter_class=HelpFormatter, add_help=False)
-    p.add_argument("-h", "--help", action="help", help=argparse.SUPPRESS)
+def _file_state(path):
+    return paint("✓", "green") if os.path.exists(path) else paint("missing", "yellow")
+
+def _policy_default_browsers():
+    try:
+        env = policy_read_env(DEFAULT_POLICY_CONFIG, required=False)
+    except SystemExit:
+        env = None
+    return (env or {}).get("BROWSERS", "chrome").replace(",", " ").split()
+
+def help_pages():
+    conf, pol = tilde(DEFAULT_CONFIG), tilde(DEFAULT_POLICY_CONFIG)
+    linux_ok = [b for b, (_, d) in POLICY_TARGETS.items() if d or host_os() != "linux"]
+    target_opts = [
+        ("--profile NAME", "only this profile (e.g. Default, or part of its name)"),
+        ("--all", "every profile of the browser"),
+        ("--root DIR", "a browser's user-data folder, for one cobalt ls doesn't know"),
+    ]
+    return {
+        "cobalt": {
+            "title": "bookmarks, search engines, theme and extension policy for your browsers",
+            "usage": ["cobalt <command> [browser] [options]"],
+            "sections": [
+                ("commands", [
+                    ("ls", "list the browsers and profiles cobalt can see"),
+                    ("push [browser]", f"make a browser's bookmarks bar and search engines match {conf}"),
+                    ("pull [browser]", f"save a browser's bookmarks bar and search engines into {conf}"),
+                    ("seed [browser] [color]", "set the theme accent color"),
+                    ("avatar <png> [browser]", "replace the profile picture"),
+                    ("policy <action>", "control which extensions a browser accepts, and lock its network settings"),
+                ]),
+                ("", "browser is chrome unless you name another one (cobalt ls shows them)."),
+                ("examples", [
+                    ("cobalt push --dry", "preview what push would change in chrome"),
+                    ("cobalt push brave --all", "push into every brave profile"),
+                    ("cobalt seed '#7C4DFF'", "purple accent in chrome"),
+                    ("cobalt policy status", "what each browser's policy is right now"),
+                ]),
+                ("files", [
+                    (conf, _file_state(DEFAULT_CONFIG) + paint("  bookmarks + engines  ($COBALT_CONFIG)", "dim")),
+                    (pol, _file_state(DEFAULT_POLICY_CONFIG) + paint("  extension policy  ($COBALT_POLICY)", "dim")),
+                ]),
+            ],
+            "footer": "cobalt <command> -h  for a command's options and examples",
+        },
+        "ls": {
+            "title": "list the browsers and profiles cobalt can see",
+            "usage": ["cobalt ls"],
+            "sections": [
+                ("", "the names on the left are what you pass as [browser] to the other "
+                     "commands; the second line lists that browser's profiles (for --profile)."),
+            ],
+        },
+        "push": {
+            "title": f"make a browser match {conf}",
+            "usage": ["cobalt push [browser] [options]"],
+            "sections": [
+                ("", "rewrites the bookmarks bar so it is exactly the file: missing items are "
+                     "added, renamed ones updated, and anything on the bar that isn't in the "
+                     "file is removed. search engines from the file are added or updated. "
+                     "the old files are kept as *.cobalt-bak. quit the browser first."),
+                ("options", target_opts + [
+                    ("--dry", "show what would change, write nothing"),
+                    ("--prune", "also delete search engines cobalt added earlier that are no longer in the file"),
+                    ("--config FILE", f"use this file instead of {conf}"),
+                ]),
+                ("examples", [
+                    ("cobalt push --dry", "preview, chrome"),
+                    ("cobalt push", "write it, chrome"),
+                    ("cobalt push brave --profile Work", "one brave profile"),
+                    ("cobalt push --all --prune", "every chrome profile, drop stale engines"),
+                ]),
+            ],
+        },
+        "pull": {
+            "title": f"save a browser's bookmarks bar and search engines into {conf}",
+            "usage": ["cobalt pull [browser] [options]"],
+            "sections": [
+                ("", "overwrites the file with what the browser has. engines that are in the "
+                     "file but not in the browser are kept. use -o to write somewhere else "
+                     "and compare first."),
+                ("options", [target_opts[0],
+                             ("--all", "with several profiles, read the first one"),
+                             target_opts[2],
+                             ("-o, --out FILE", "write here instead"),
+                             ("--config FILE", f"use this file instead of {conf}")]),
+                ("examples", [
+                    ("cobalt pull -o /tmp/bar.conf", "look before you overwrite"),
+                    ("cobalt pull", "chrome into the config"),
+                    ("cobalt pull firefox", "start the config from firefox"),
+                ]),
+            ],
+        },
+        "seed": {
+            "title": "set the theme accent color",
+            "usage": ["cobalt seed [browser] [color] [options]"],
+            "sections": [
+                ("", f"color is a hex color like '#7C4DFF'; quote it, or the shell treats # as a "
+                     f"comment. no color = {DEFAULT_SEED}. writes the profile's Preferences (backup "
+                     "in Preferences.cobalt-bak). quit the browser first. applying a theme "
+                     "extension resets it; run seed again afterwards."),
+                ("options", target_opts + [
+                    ("--secondary COLOR", "a different color for icons (default: the same)"),
+                    ("--dry", "show old → new, write nothing"),
+                    ("--force", "write even though the browser is running (it may overwrite it)"),
+                ]),
+                ("examples", [
+                    ("cobalt seed", f"chrome, {DEFAULT_SEED}"),
+                    ("cobalt seed '#7C4DFF'", "chrome, purple"),
+                    ("cobalt seed brave '#3DDC84'", "brave, green"),
+                ]),
+            ],
+        },
+        "avatar": {
+            "title": "replace the profile picture",
+            "usage": ["cobalt avatar <png> [browser] [options]"],
+            "sections": [
+                ("", "png should be 192x192. every profile of the browser gets it. quit the "
+                     "browser first."),
+                ("options", [target_opts[2],
+                             ("--dry", "show what would change, write nothing"),
+                             ("--force", "write even though the browser is running")]),
+                ("examples", [
+                    ("cobalt avatar ~/me.png", "chrome"),
+                    ("cobalt avatar ~/me.png brave", "brave"),
+                ]),
+            ],
+        },
+        "policy": {
+            "title": "control which extensions a browser accepts, and lock its network settings",
+            "usage": ["cobalt policy <action> [browsers] [options]"],
+            "sections": [
+                ("", f"what to allow is set in {pol}. cobalt installs it as a managed browser "
+                     "policy (Linux: root-owned file, asks for sudo; macOS: a profile you approve "
+                     "in System Settings). extensions not on the list are blocked, and nothing "
+                     "running as you can change the policy."),
+                ("actions", [
+                    ("status", "what policy each browser has now, which installed extensions it "
+                               "blocks, and whether it matches the config. changes nothing"),
+                    ("apply [browsers]", "install the config's policy (use --dry to preview it)"),
+                    ("dev [browsers]", "unlock briefly so Load unpacked / Reload work in "
+                                       "chrome://extensions, then lock again when you press Enter"),
+                    ("remove [browsers]", "uninstall the policy"),
+                    ("prune [browsers]", "remove unpacked extensions that load from folders "
+                                         "you can write (not root-owned) from every profile. "
+                                         "browser must be closed; --dry to preview. none "
+                                         "given = every Chromium-family browser"),
+                ]),
+                ("", f"browsers: {' '.join(linux_ok)}. none given = BROWSERS= in the config "
+                     f"(now: {' '.join(_policy_default_browsers()) or 'chrome'})."),
+                ("options", [
+                    ("--dry", "apply: show the policy, install nothing. prune: list what it would remove"),
+                    ("--os linux|macos", "with apply --dry: preview the other OS's policy"),
+                    ("--policy FILE", f"use this file instead of {pol}"),
+                ]),
+                ("examples", [
+                    ("cobalt policy status", "start here"),
+                    ("cobalt policy apply --dry", "see what apply would install"),
+                    ("cobalt policy apply", "install it for BROWSERS="),
+                    ("cobalt policy dev", "load or reload an unpacked extension"),
+                    ("cobalt policy remove chrome", "take it off chrome"),
+                    ("cobalt policy prune", "unblock a browser that refuses to start over "
+                                            "unpacked extensions you can write"),
+                ]),
+                ("files", [
+                    (pol, _file_state(DEFAULT_POLICY_CONFIG) +
+                     ("" if os.path.exists(DEFAULT_POLICY_CONFIG)
+                      else paint("  start from cobalt.policy.example", "dim"))),
+                ]),
+            ],
+        },
+    }
+
+def _wrap(text, width, indent):
+    import textwrap
+    lines = textwrap.wrap(text, max(30, width - indent)) or [""]
+    return ("\n" + " " * indent).join(lines)
+
+def _visible_len(s):
+    return len(re.sub(r"\033\[[0-9;]*m", "", s))
+
+def render_help(name):
+    page = help_pages()[name]
+    width = min(100, shutil.get_terminal_size().columns)
+    out = []
+    head = "cobalt" if name == "cobalt" else f"cobalt {name}"
+    out.append(f"{paint(head, 'bold', 'cyan')}  {page['title']}")
+    out.append("")
+    out.append(paint("usage", "bold"))
+    for u in page["usage"]:
+        out.append(f"  {u}")
+    for title, body in page["sections"]:
+        out.append("")
+        if title:
+            out.append(paint(title, "bold"))
+        if isinstance(body, str):
+            out.append("  " + _wrap(body, width, 2))
+            continue
+        col = min(max(len(left) for left, _ in body), 34) + 4
+        for left, right in body:
+            pad = col - 2 - len(left)
+            if pad < 2:
+                out.append(f"  {paint(left, 'cyan')}")
+                left, pad = "", col - 2
+            text = right if _visible_len(right) != len(right) else _wrap(right, width, col)
+            out.append(f"  {paint(left, 'cyan')}{' ' * pad}{text}")
+    if page.get("footer"):
+        out.append("")
+        out.append(paint(page["footer"], "dim"))
+    return "\n".join(out)
+
+class HelpAction(argparse.Action):
+    def __init__(self, option_strings, dest, page="cobalt", **kw):
+        super().__init__(option_strings, dest=argparse.SUPPRESS, default=argparse.SUPPRESS,
+                         nargs=0, help=argparse.SUPPRESS)
+        self.page = page
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        print(render_help(self.page))
+        sys.exit(0)
+
+class Parser(argparse.ArgumentParser):
+    """argparse with cobalt's help pages and short, actionable errors."""
+    page = "cobalt"
+    choices_word = "command"
+
+    def error(self, message):
+        import difflib
+        m = re.match(r"argument [^:]+: invalid choice: '([^']*)'(?:, maybe you meant '[^']*'\?)? \(choose from (.*)\)", message)
+        if m:
+            bad, choices = m.group(1), re.findall(r"'([^']+)'", m.group(2))
+            message = f"unknown {self.choices_word} '{bad}'"
+            close = difflib.get_close_matches(bad, choices, 1, 0.5)
+            if close:
+                message += f"; did you mean {paint(close[0], 'cyan', stream=sys.stderr)}?"
+            else:
+                message += f" (one of: {', '.join(c for c in choices if c != 'list')})"
+        else:
+            message = re.sub(r"^unrecognized arguments: ", "unknown option ", message)
+            message = re.sub(r"^the following arguments are required: ", "missing ", message)
+            message = message.replace("expected one argument", "needs a value")
+            message = re.sub(r"^argument ([^:]+): ", r"\1 ", message)
+            message = re.sub(r"^(\S+)/(\S+) ", r"\2 ", message)
+        hint = "cobalt -h" if self.page == "cobalt" else f"cobalt {self.page} -h"
+        tag = paint("error", "red", "bold", stream=sys.stderr)
+        sys.stderr.write(f"{tag}: {message}\n{paint(hint, 'cyan', stream=sys.stderr)}"
+                         f"{paint('  for usage and examples', 'dim', stream=sys.stderr)}\n")
+        sys.exit(2)
+
+def subcommand(sub, name, aliases=()):
+    p = sub.add_parser(name, aliases=list(aliases), prog=f"cobalt {name}", add_help=False)
+    p.page = name
+    p.choices_word = "action" if name == "policy" else "argument"
+    p.add_argument("-h", "--help", action=HelpAction, page=name)
     return p
 
 def target_args(p, browser=True):
     if browser:
-        p.add_argument("browser", nargs="?", default="chrome", help=argparse.SUPPRESS)
-    p.add_argument("--profile", metavar="NAME", help="one profile, e.g. Default")
-    p.add_argument("--all", dest="all_profiles", action="store_true", help="every profile")
-    p.add_argument("--root", metavar="DIR", help="user-data dir of a browser not in `cobalt ls`")
+        p.add_argument("browser", nargs="?", default="chrome")
+    p.add_argument("--profile", metavar="NAME")
+    p.add_argument("--all", dest="all_profiles", action="store_true")
+    p.add_argument("--root", metavar="DIR")
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(
-        prog="cobalt", usage="cobalt <command> [options]", add_help=False,
-        formatter_class=HelpFormatter,
-        description=(
-            "bookmarks, search engines, theme and policy for your browsers\n"
-            "\n"
-            "commands:\n"
-            "  ls                      list browsers and profiles\n"
-            "  push [browser]          write cobalt.conf into a browser\n"
-            "  pull [browser]          write a browser's bar and engines into cobalt.conf\n"
-            "  seed [browser] [color]  set the theme accent color\n"
-            "  avatar <png> [browser]  replace the profile avatar\n"
-            "  policy <action>         extension allowlist and network lock\n"
-            "\n"
-            "browser defaults to chrome. `cobalt <command> -h` for options."))
-    ap.add_argument("-h", "--help", action="help", help=argparse.SUPPRESS)
-    ap.add_argument("--config", default=DEFAULT_CONFIG, metavar="FILE",
-                    help=f"bookmarks config (default {tilde(DEFAULT_CONFIG)})")
-    sub = ap.add_subparsers(dest="cmd", required=True, metavar="<command>", help=argparse.SUPPRESS)
+    ap = Parser(prog="cobalt", add_help=False)
+    ap.add_argument("-h", "--help", action=HelpAction, page="cobalt")
+    ap.add_argument("--config", default=DEFAULT_CONFIG, metavar="FILE")
+    sub = ap.add_subparsers(dest="cmd", metavar="<command>", parser_class=Parser)
+    parsers = {}
 
-    subcommand(sub, "ls", "cobalt ls", "list browsers and profiles", aliases=["list"])
+    parsers["ls"] = subcommand(sub, "ls", aliases=["list"])
 
-    p = subcommand(sub, "push", "cobalt push [browser] [options]",
-                   "write cobalt.conf into a browser's bookmarks bar and search engines")
+    p = parsers["push"] = subcommand(sub, "push")
     target_args(p)
-    p.add_argument("--prune", action="store_true", help="delete engines cobalt added that left the config")
-    p.add_argument("--dry", action="store_true", help="show changes, write nothing")
+    p.add_argument("--prune", action="store_true")
+    p.add_argument("--dry", action="store_true")
+    p.add_argument("--config", default=argparse.SUPPRESS, metavar="FILE")
 
-    p = subcommand(sub, "pull", "cobalt pull [browser] [options]",
-                   "write a browser's bookmarks bar and search engines into cobalt.conf")
+    p = parsers["pull"] = subcommand(sub, "pull")
     target_args(p)
-    next(x for x in p._actions if x.dest == "all_profiles").help = "with several profiles, read the first"
-    p.add_argument("-o", "--out", metavar="FILE", help="write here instead of the config")
+    p.add_argument("-o", "--out", metavar="FILE")
+    p.add_argument("--config", default=argparse.SUPPRESS, metavar="FILE")
 
-    p = subcommand(sub, "seed", "cobalt seed [browser] [color] [options]",
-                   f"set the theme accent color (default {DEFAULT_SEED}); quote the #")
-    p.add_argument("browser", nargs="?", default="chrome", help=argparse.SUPPRESS)
-    p.add_argument("hex_color", nargs="?", help=argparse.SUPPRESS)
+    p = parsers["seed"] = subcommand(sub, "seed")
+    p.add_argument("browser", nargs="?", default="chrome")
+    p.add_argument("hex_color", nargs="?")
     target_args(p, browser=False)
-    p.add_argument("--secondary", metavar="COLOR", help="separate icon color (default: same)")
-    p.add_argument("--force", action="store_true", help="write even if the browser is running")
-    p.add_argument("--dry", action="store_true", help="show changes, write nothing")
+    p.add_argument("--secondary", metavar="COLOR")
+    p.add_argument("--force", action="store_true")
+    p.add_argument("--dry", action="store_true")
 
-    p = subcommand(sub, "avatar", "cobalt avatar <png> [browser] [options]",
-                   "replace every profile avatar with one 192x192 PNG")
-    p.add_argument("image", help=argparse.SUPPRESS)
-    p.add_argument("browser", nargs="?", default="chrome", help=argparse.SUPPRESS)
-    p.add_argument("--root", metavar="DIR", help="user-data dir of a browser not in `cobalt ls`")
-    p.add_argument("--force", action="store_true", help="write even if the browser is running")
-    p.add_argument("--dry", action="store_true", help="show changes, write nothing")
+    p = parsers["avatar"] = subcommand(sub, "avatar")
+    p.add_argument("image", nargs="?")
+    p.add_argument("browser", nargs="?", default="chrome")
+    p.add_argument("--root", metavar="DIR")
+    p.add_argument("--force", action="store_true")
+    p.add_argument("--dry", action="store_true")
 
-    p = subcommand(sub, "policy", "cobalt policy <action> [browsers] [options]",
-                   "extension allowlist and network lock, from cobalt.policy\n"
-                   "\n"
-                   "actions:\n"
-                   "  status   what every browser has right now\n"
-                   "  apply    install the policy\n"
-                   "  dev      unlock so Load unpacked works, lock again on Enter\n"
-                   "  remove   uninstall\n"
-                   "\n"
-                   f"browsers: {' '.join(POLICY_TARGETS)} (default BROWSERS= in cobalt.policy)")
-    p.add_argument("action", choices=["status", "apply", "dev", "remove"],
-                   metavar="<action>", help=argparse.SUPPRESS)
-    p.add_argument("browsers", nargs="*", help=argparse.SUPPRESS)
-    p.add_argument("--dry", action="store_true", help="with apply: show it, install nothing")
-    p.add_argument("--os", choices=["linux", "macos"], metavar="OS", help="with apply --dry: preview linux or macos")
-    p.add_argument("--policy", default=DEFAULT_POLICY_CONFIG, metavar="FILE",
-                   help=f"default {tilde(DEFAULT_POLICY_CONFIG)}")
+    p = parsers["policy"] = subcommand(sub, "policy")
+    p.add_argument("action", nargs="?", choices=["status", "apply", "dev", "remove", "prune"])
+    p.add_argument("browsers", nargs="*")
+    p.add_argument("--dry", action="store_true")
+    p.add_argument("--os", choices=["linux", "macos"])
+    p.add_argument("--policy", default=DEFAULT_POLICY_CONFIG, metavar="FILE")
 
-    args = ap.parse_args(argv)
-    {"ls": cmd_list, "list": cmd_list, "push": cmd_push, "pull": cmd_pull,
-     "seed": cmd_seed, "avatar": cmd_avatar, "policy": cmd_policy}[args.cmd](args)
+    args, extra = ap.parse_known_args(argv)
+    if not args.cmd:
+        print(render_help("cobalt"))
+        return
+    cmd = "ls" if args.cmd == "list" else args.cmd
+    if extra:
+        parsers[cmd].error(f"unrecognized arguments: {' '.join(extra)}")
+    # bare `cobalt policy` / `cobalt avatar`: show what you can do, not an error
+    if (cmd == "policy" and not args.action) or (cmd == "avatar" and not args.image):
+        print(render_help(cmd))
+        return
+    {"ls": cmd_list, "push": cmd_push, "pull": cmd_pull,
+     "seed": cmd_seed, "avatar": cmd_avatar, "policy": cmd_policy}[cmd](args)
 
 if __name__ == "__main__":
     main()
