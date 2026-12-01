@@ -904,15 +904,15 @@ def browser_running(root):
 def cmd_seed(args):
     hex_raw = args.hex_color
     if hex_raw is None:
-        # allow `cobalt seed '#7C4DFF'` — browser positional defaults to chrome
+        # allow `cobalt seed '#7C4DFF'` — browser positional defaults to chrome.
+        # a bare browser name (chrome, helium, ...) uses DEFAULT_SEED.
         try:
             hex_to_skcolor(args.browser)
         except ValueError:
-            if args.browser in browser_roots() and args.browser != "chrome":
-                die(f"no color given (cobalt seed {args.browser} '#7C4DFF')")
-            if args.browser != "chrome":
+            if args.browser in browser_roots():
+                hex_raw = DEFAULT_SEED
+            else:
                 die(f"'{args.browser}' is not a browser or a hex color (quote the #: '#7C4DFF')")
-            hex_raw = DEFAULT_SEED
         else:
             args.browser, hex_raw = "chrome", args.browser
 

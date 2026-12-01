@@ -39,7 +39,7 @@ enum Browser {
     }
 
     static func isChromiumFamily(_ app: NSRunningApplication) -> Bool {
-        let names = ["chromium", "chrome", "brave", "edge", "arc", "vivaldi", "opera"]
+        let names = ["chromium", "chrome", "brave", "edge", "arc", "vivaldi", "opera", "helium"]
         let name = (app.localizedName ?? "").lowercased()
         let exec = app.executableURL?.lastPathComponent.lowercased() ?? ""
         return names.contains { name.contains($0) || exec.contains($0) }

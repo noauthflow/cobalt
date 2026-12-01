@@ -129,12 +129,18 @@ final class Favicons {
     }
 
     private func fromChromeDB(_ domain: String, pageURL: String?) -> (data: Data, image: NSImage)? {
-        let chromeDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("Google/Chrome", isDirectory: true)
-        guard let profiles = try? FileManager.default.contentsOfDirectory(atPath: chromeDir.path) else { return nil }
+        // every chromium browser's profile root we know about (chrome, helium);
+        // the icon cache is per-domain, so whichever browser has it wins
+        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        let roots = ["Google/Chrome", "net.imput.helium"].map {
+            support.appendingPathComponent($0, isDirectory: true)
+        }
         let target = host(domain)
-        for profile in profiles {
-            let dbPath = chromeDir.appendingPathComponent("\(profile)/Favicons").path
+        let dbPaths = roots.flatMap { root -> [String] in
+            let profiles = (try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? []
+            return profiles.map { root.appendingPathComponent("\($0)/Favicons").path }
+        }
+        for dbPath in dbPaths {
             guard FileManager.default.fileExists(atPath: dbPath) else { continue }
             // chrome holds the db open; work on a throwaway copy (wal + journal
             // ride along so nothing committed is missed)
