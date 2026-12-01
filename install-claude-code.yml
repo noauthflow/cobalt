@@ -1,0 +1,16 @@
+---
+# Installs the Claude Code CLI for the connecting user via the official installer.
+# Usage: ansible-playbook -i <inventory> install-claude-code.yml
+- name: Install Claude Code CLI
+  hosts: all
+  become: false  # installer is per-user (~/.local/bin), don't run as root
+
+  tasks:
+    - name: Ensure curl is present
+      ansible.builtin.command: which curl
+      changed_when: false
+
+    - name: Run Claude Code installer
+      ansible.builtin.shell: set -o pipefail && curl -fsSL https://claude.ai/install.sh | bash
+      args:
+        executable: /bin/bash
