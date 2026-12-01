@@ -13,17 +13,14 @@ needs python 3.8+ (stdlib only, nothing to build). no special macOS permissions 
 
 ## commands
 
-    cobalt ls                      list detected browsers/profiles
-    cobalt push [--browser B] [--profile P] [--dry]
-                                        config -> browser (bar made to match exactly)
-    cobalt pull [--browser B] [--profile P]
-                                        browser -> config (exact nesting/order)
-    cobalt seed [hex] [--secondary hex] [--profile P] [--all] [--force] [--dry]
-                                        set chrome's theme accents: user_color (primary:
-                                        omnibox focus ring) and user_color2 (secondary:
-                                        icon colors). --secondary defaults to the same
-                                        color. default seed: #C7B8E8
-    cobalt avatar IMAGE [browser]  replace chromium profile avatar PNGs (192x192)
+    cobalt ls                       list browsers and profiles
+    cobalt push [browser]           write cobalt.conf into a browser
+    cobalt pull [browser]           write a browser's bar and engines into cobalt.conf
+    cobalt seed [browser] [color]   set the theme accent color
+    cobalt avatar <png> [browser]   replace the profile avatar
+    cobalt policy <action>          extension allowlist and network lock
+
+browser defaults to chrome. `cobalt <command> -h` lists options.
 
 `--root /path/to/user-data-dir` targets any chromium fork not auto-detected.
 
@@ -46,6 +43,65 @@ blank lines and `#` comments are ignored. top level = directly on the bookmarks 
 nesting: a line belongs to the nearest `[Folder]` above it whose indentation is strictly smaller. any width works (spaces or tabs, consistent width recommended); `pull` emits 2 spaces per level.
 
 see `cobalt.conf.example` for a working starting point.
+
+## policy (~/.config/cobalt.policy)
+
+managed browser policy: a root-owned file (Linux) or a configuration profile
+(macOS) that the browser reads at startup and that overrides the profile. a
+process running as you can't change it. everything in it comes from
+`~/.config/cobalt.policy` (see `cobalt.policy.example`):
+
+- **extension allowlist:** `WEBSTORE_<NAME>=<id>` lines, `WEBSTORE_MODE`
+  (`allowed`/`force_installed`), colon-separated `UNPACKED_LINUX` /
+  `UNPACKED_MACOS` folders. anything not listed is blocked, so malware editing
+  a profile can't add a working extension. unpacked IDs are hashed from the
+  folder's real path (or the manifest `key`), so re-apply after moving one.
+- **network lock**, each `yes`/`no` (missing = no):
+  `BLOCK_EXTERNAL_EXTENSIONS` (`External Extensions/*.json` drop-ins),
+  `BLOCK_PROXIES` (`ProxyMode=direct`), `BLOCK_USER_CAS`
+  (`CAPlatformIntegrationEnabled=false`), `BLOCK_CUSTOM_DNS`
+  (`DnsOverHttpsMode=off`).
+- `BROWSERS=` which browsers `apply` / `dev` / `remove` target by default.
+
+commands:
+
+    cobalt policy status                  every browser: what policy it has right now, in plain
+                                          words, which installed extensions it blocks, and
+                                          whether it matches the config
+    cobalt policy apply [browsers] [--dry] [--os linux|macos]
+                                          install the config's policy (--dry: just show it)
+    cobalt policy dev [browsers]          open briefly so Load unpacked / Reload work, then lock
+    cobalt policy remove [browsers]       uninstall
+
+| browser | macOS payload (preference domain) | Linux dir |
+|---|---|---|
+| chrome | `com.google.Chrome` | `/etc/opt/chrome/policies/managed` |
+| chromium | `org.chromium.Chromium` | `/etc/chromium/policies/managed` |
+| helium | `net.imput.helium` | not verified yet, refused |
+| brave | `com.brave.Browser` | `/etc/brave/policies/managed` |
+| edge | `com.microsoft.Edge` | `/etc/opt/edge/policies/managed` |
+
+**Linux:** writes `cobalt-policy.json` (root 0644) into each browser's dir via
+sudo, and removes the old `mp35n-extensions.json`.
+
+**macOS:** writes one configuration profile, *cobalt browser policy*
+(system scope, one payload per domain), to
+`~/Library/Caches/cobalt/policy.mobileconfig` and opens it. approve it in
+System Settings → General → Device Management. macOS 27 has no
+`profiles install`, so every change is one approval. re-applying replaces the
+profile in place. don't hand-place plists in `/Library/Managed Preferences`:
+a plist with no profile behind it gets pruned.
+
+**why `dev` exists:** while `*` is blocked, Chromium greys out *Load unpacked*
+and *Reload* entirely, allowlist or not. allowlisted Web Store extensions
+install fine while locked. `dev` installs the open variant (your IDs allowed,
+nothing blocked by default), waits for Enter, then installs the locked one
+again, even after Ctrl-C. on macOS that's two approvals, and the open policy
+stays active until you approve the locked one (`cobalt policy status` shows
+which is live).
+
+built-in (component) extensions like Helium's bundled uBlock Origin aren't
+affected. Firefox-family browsers use `policies.json` and aren't handled.
 
 ## supported browsers
 

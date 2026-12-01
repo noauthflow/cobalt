@@ -67,7 +67,7 @@ D-Bus.
   root-owned `mp35n.portal` points at `org.freedesktop.secrets`. If Chrome
   still starts and mp35n never delivers, `35 run` kills it and locks.
 - **Allowlisted writable extension.** Unpacked extension IDs hash the folder
-  path, not the code. `apply-policy.sh` now allowlists root-owned copies in
+  path, not the code. `cobalt policy` now allowlists root-owned copies in
   `/usr/local/share/mp35n/extensions/`; `35 run` refuses to start while an
   allowed unpacked extension loads from a folder you can write.
 - **ptrace.** At `kernel.yama.ptrace_scope` 0 anything of yours can attach
@@ -90,7 +90,7 @@ D-Bus.
   with the current parameters on the next unlock.
 - **Profile tampering.** An extension with `cookies` permission gets cookies
   legitimately. Closed only while the policy has `"*": blocked`
-  (`35 status` shows it; `apply-policy.sh --dev` drops it). Flags in
+  (`35 status` shows it; `cobalt policy dev` drops it). Flags in
   `Local State` are not covered.
 - **Forced v10.** A `lock` during launch, or starting Chrome directly, makes
   Chrome drop v12 cookies (you're logged out) and write unprotected v10.
@@ -107,7 +107,7 @@ D-Bus.
   the portal's key request. The daemon then refuses unlocks, alerts, shows
   the holder in `35 status`, and takes the name back when it is freed.
 - **Network lock.** Proxy env vars are stripped and refused; the managed
-  policy (`apply-policy.sh`) sets `ProxyMode: direct`,
+  policy (`cobalt policy apply`) sets `ProxyMode: direct`,
   `CAPlatformIntegrationEnabled: false`, `DnsOverHttpsMode: off`.
   `35 status` shows whether it is in place.
 - **Root.** Root can read the key from Chrome's memory.

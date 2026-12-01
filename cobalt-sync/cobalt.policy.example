@@ -1,0 +1,39 @@
+# cobalt policy: extension allowlist + network lock, read by `cobalt policy`.
+# Everything not listed here is blocked. Copy to ~/.config/cobalt.policy.
+#
+# Plain KEY=VALUE lines. Not executed by a shell; `~` and `$HOME` expand.
+
+# Browsers `cobalt policy` targets when you don't name any.
+# Supported: chrome chromium helium brave edge (helium: macOS only so far)
+BROWSERS=chrome
+
+# --- Web Store extensions -------------------------------------------------
+# The ID comes from the extension's signing key, so it is identical on every
+# OS. Every variable starting with WEBSTORE_ is an allowed ID.
+WEBSTORE_1PASSWORD=aeblfdkhhhdcdjpifhhbdiojplfjncoa
+
+# allowed          you may install them (Web Store "Add to Chrome")
+# force_installed  the browser installs them and you cannot remove/disable them
+WEBSTORE_MODE=allowed
+
+# --- Unpacked extensions ("Load unpacked") --------------------------------
+# Colon-separated directories, per OS. The ID is derived from the absolute
+# path (unless manifest.json has a "key"), so IDs differ per machine and
+# change if a folder moves. Re-run `cobalt policy apply` after changes.
+UNPACKED_LINUX=
+UNPACKED_MACOS=
+
+# --- network lock ----------------------------------------------------------
+# Stops a process running as you from reading browser traffic (and cookies)
+# with its own proxy or DNS plus its own CA. yes / no; a missing line = no.
+
+# BlockExternalExtensions: ignore External Extensions/*.json drop-ins
+BLOCK_EXTERNAL_EXTENSIONS=yes
+# ProxyMode=direct: ignore every proxy (env vars, flags, extensions, settings).
+# Breaks Burp in this browser; use Burp's built-in browser instead.
+BLOCK_PROXIES=yes
+# CAPlatformIntegrationEnabled=false: trust only built-in root CAs, not ones
+# added to your login keychain / ~/.pki/nssdb
+BLOCK_USER_CAS=yes
+# DnsOverHttpsMode=off: system DNS only, no DoH server set in the profile
+BLOCK_CUSTOM_DNS=yes

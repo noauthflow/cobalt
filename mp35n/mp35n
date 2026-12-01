@@ -97,7 +97,7 @@ CHROME_ENV_BLOCK = (
 )
 
 # Managed policy that stops traffic interception: no proxy, no user-added
-# CAs, no profile-set DNS server. Installed by chrome-policy/apply-policy.sh.
+# CAs, no profile-set DNS server. Installed by `cobalt policy apply`.
 NETWORK_POLICY = {"ProxyMode": "direct",
                   "CAPlatformIntegrationEnabled": False,
                   "DnsOverHttpsMode": "off"}
@@ -1072,7 +1072,7 @@ def launch_guard(chrome):
         return ("these allowed unpacked extensions load from folders you can "
                 "write, so anything running as you can change their code and "
                 "read every cookie: " + "; ".join(f"{n} ({p}: {w})" for n, p, w in bad)
-                + ". Run chrome-policy/apply-policy.sh --dev and load them "
+                + ". Run `cobalt policy dev` and load them "
                 "from /usr/local/share/mp35n/extensions instead.")
     return None
 
@@ -1370,7 +1370,7 @@ def print_chrome_policy_status():
     print()
     ok = all(pol.get(k) == v for k, v in NETWORK_POLICY.items())
     status_row("network", paint("locked", "green") if ok else paint("not locked", "red"),
-               None if ok else "run ~/cobalt/mp35n/chrome-policy/apply-policy.sh")
+               None if ok else "run `cobalt policy apply`")
     width = max(len(k) for k in NETWORK_POLICY)
     for k, v in NETWORK_POLICY.items():
         good = pol.get(k) == v

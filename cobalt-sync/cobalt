@@ -24,6 +24,23 @@ GUID_PREFIX = "COBALT-"
 
 DEFAULT_SEED = "#C7B8E8"  # `cobalt seed` with no color — the purple
 
+def _color_ok(stream):
+    return stream.isatty() and not os.environ.get("NO_COLOR")
+
+def paint(text, *styles):
+    if not styles or not _color_ok(sys.stdout):
+        return text
+    codes = {"bold": "1", "dim": "2", "red": "31", "green": "32", "yellow": "33", "cyan": "36"}
+    return "\033[" + ";".join(codes[s] for s in styles) + "m" + text + "\033[0m"
+
+def die(msg):
+    tag = "\033[31;1merror\033[0m" if _color_ok(sys.stderr) else "error"
+    sys.exit(f"{tag}: {msg}")
+
+def tilde(path):
+    home = os.path.expanduser("~")
+    return "~" + path[len(home):] if path == home or path.startswith(home + os.sep) else path
+
 def browser_roots():
     home = os.path.expanduser("~")
     if sys.platform == "darwin":
@@ -129,11 +146,11 @@ def resolve_target(args):
     if args.root:
         root = os.path.abspath(os.path.expanduser(args.root))
         if not os.path.isdir(root):
-            sys.exit(f"error: --root {root} does not exist")
+            die(f"--root {root} does not exist")
     else:
         root = browser_roots().get(args.browser)
         if not root or not os.path.isdir(root):
-            sys.exit(f"error: browser '{args.browser}' not found. Try `list`, or pass --root.")
+            die(f"{args.browser} not found (see `cobalt ls`, or pass --root)")
     profiles = find_profiles(root)
     names = [os.path.basename(p) for p in profiles]
 
@@ -147,16 +164,14 @@ def resolve_target(args):
             if len(candidates) == 1:
                 return root, candidates
             if len(candidates) > 1:
-                sys.exit(f"error: --profile '{args.profile}' matches several profiles: "
-                         f"{', '.join(os.path.basename(c) for c in candidates)}")
-        sys.exit(f"error: profile '{args.profile}' not found under {root}\n"
-                 f"       profiles: {', '.join(names)}")
+                die(f"--profile '{args.profile}' matches "
+                    f"{', '.join(os.path.basename(c) for c in candidates)}")
+        die(f"no profile '{args.profile}' (have: {', '.join(names)})")
 
     if not profiles:
-        sys.exit(f"error: no profiles found under {root}")
+        die(f"no profiles in {tilde(root)}")
     if len(profiles) > 1 and not getattr(args, "all_profiles", False):
-        sys.exit(f"error: multiple profiles found: {', '.join(names)}\n"
-                 f"       pass --profile <name> to pick one, or --all for every profile")
+        die(f"several profiles ({', '.join(names)}); pick one with --profile, or --all")
     return root, profiles
 
 def favicon_for(url):
@@ -184,7 +199,7 @@ def parse_config(path):
             if stripped.startswith("[") and stripped.endswith("]"):
                 name = stripped[1:-1].strip()
                 if not name:
-                    sys.exit(f"config error, line {n}: empty folder name")
+                    die(f"{tilde(path)}:{n}: empty folder name")
                 node = {"type": "folder", "name": name, "children": []}
                 parent.append(node)
                 stack.append((indent, node["children"]))
@@ -198,7 +213,7 @@ def parse_config(path):
             if len(parts) == 1 and "=" in stripped:
                 kw, url = (s.strip() for s in stripped.split("=", 1))
                 if not kw or not url:
-                    sys.exit(f"config error, line {n}: expected `keyword = url`, got:\n  {stripped}")
+                    die(f"{tilde(path)}:{n}: expected `keyword = url`: {stripped}")
                 engines.append(make_engine(kw, kw, url, n))
                 continue
 
@@ -207,18 +222,18 @@ def parse_config(path):
             elif len(parts) >= 3:
                 name, keyword, url = parts[0], parts[1], "|".join(parts[2:])
             else:
-                sys.exit(f"config error, line {n}: expected `Name | url` or "
+                die(f"{tilde(path)}:{n}: expected `Name | url` or "
                          f"`Name | keyword | url`, got:\n  {stripped}")
             if not url:
-                sys.exit(f"config error, line {n}: missing url")
+                die(f"{tilde(path)}:{n}: missing url")
 
             if keyword:
                 if "|" in keyword:
-                    sys.exit(f"config error, line {n}: keyword must not contain '|'")
+                    die(f"{tilde(path)}:{n}: keyword must not contain '|'")
                 engines.append(make_engine(name, keyword, url, n))
             else:
                 if "|" in name:
-                    sys.exit(f"config error, line {n}: bookmark name contains '|' — rename it")
+                    die(f"{tilde(path)}:{n}: bookmark name contains '|'")
                 parent.append({"type": "url", "name": name, "url": url})
     return tree, engines
 
@@ -249,12 +264,12 @@ def push_engines(profile, engines, prune, dry):
     try:
         con = sqlite3.connect(path)
     except sqlite3.OperationalError as e:
-        sys.exit(f"error: cannot open {path} ({e}) — is the browser running? Close it and retry")
+        die(f"cannot open {path} ({e}); is the browser running?")
     actions = []
     try:
         cols = {row[1] for row in con.execute("PRAGMA table_info(keywords)")}
         if "keyword" not in cols:
-            sys.exit(f"error: {path} has no `keywords` table — open the browser once, then retry")
+            die(f"{path} has no `keywords` table; open the browser once first")
 
         now = webkit_now()
         for e in engines:
@@ -303,7 +318,7 @@ def push_engines(profile, engines, prune, dry):
             con.commit()
         return actions
     except sqlite3.OperationalError as e:
-        sys.exit(f"error: {path} is locked ({e}) — close the browser and retry")
+        die(f"{path} is locked; quit the browser")
     finally:
         con.close()
 
@@ -366,7 +381,7 @@ def push_bookmarks(profile, tree, dry):
     try:
         bar = data["roots"]["bookmark_bar"]
     except KeyError:
-        sys.exit(f"error: {path} has unexpected structure, aborting")
+        die(f"{path} has an unexpected structure")
     bar.setdefault("children", [])
 
     ids = []
@@ -483,13 +498,13 @@ def push_engines_ff(profile, engines, prune, dry):
     try:
         con = sqlite3.connect(path)
     except sqlite3.OperationalError as e:
-        sys.exit(f"error: cannot open {path} ({e}) — is the browser running? Close it and retry")
+        die(f"cannot open {path} ({e}); is the browser running?")
     actions = []
     try:
         pcols = ff_cols(con, "moz_places")
         bcols = ff_cols(con, "moz_bookmarks")
         if "keyword" not in ff_cols(con, "moz_keywords"):
-            sys.exit(f"error: {path} has no `moz_keywords` table — open the browser once, then retry")
+            die(f"{path} has no `moz_keywords` table; open the browser once first")
 
         menu = con.execute("SELECT id FROM moz_bookmarks WHERE guid = 'menu________'").fetchone()
         engine_folder = None
@@ -566,7 +581,7 @@ def push_engines_ff(profile, engines, prune, dry):
             con.commit()
         return actions
     except sqlite3.OperationalError as e:
-        sys.exit(f"error: {path} is locked ({e}) — close the browser and retry")
+        die(f"{path} is locked; quit the browser")
     finally:
         con.close()
 
@@ -575,14 +590,14 @@ def push_bookmarks_ff(profile, tree, dry):
     try:
         con = sqlite3.connect(path)
     except sqlite3.OperationalError as e:
-        sys.exit(f"error: cannot open {path} ({e}) — is the browser running? Close it and retry")
+        die(f"cannot open {path} ({e}); is the browser running?")
     created, renamed, removed = [], [], []
     try:
         bcols = ff_cols(con, "moz_bookmarks")
         pcols = ff_cols(con, "moz_places")
         row = con.execute("SELECT id FROM moz_bookmarks WHERE guid = ?", (FF_BAR_GUID,)).fetchone()
         if row is None:
-            sys.exit(f"error: no bookmarks-toolbar root in {path} — open the browser once, then retry")
+            die(f"no bookmarks-toolbar root in {path}; open the browser once first")
         bar = row[0]
 
         def children_of(pid):
@@ -660,7 +675,7 @@ def push_bookmarks_ff(profile, tree, dry):
             con.commit()
         return created, renamed, removed
     except sqlite3.OperationalError as e:
-        sys.exit(f"error: {path} is locked ({e}) — close the browser and retry")
+        die(f"{path} is locked; quit the browser")
     finally:
         con.close()
 
@@ -713,25 +728,42 @@ def backup(path, dry):
     if not dry and os.path.exists(path):
         shutil.copy2(path, path + ".cobalt-bak")
 
+def target_name(args, root):
+    return os.path.basename(root) if getattr(args, "root", None) else args.browser
+
+def profile_heading(name, profile):
+    print(f"{paint(name, 'bold')} {paint(os.path.basename(profile), 'dim')}")
+
+def shorten(text, n=70):
+    return text if len(text) <= n else text[:n - 1] + "…"
+
+def print_changes(rows, ind="    "):
+    """rows: (op, name, detail) with op in + ~ -"""
+    colors = {"+": "green", "~": "yellow", "-": "red"}
+    width = max((len(r[1]) for r in rows), default=0)
+    for op, name, detail in rows:
+        print(f"{ind}{paint(op, colors[op])} {name.ljust(width)}  {paint(shorten(detail), 'dim')}".rstrip())
+
+def dry_footer(dry):
+    if dry:
+        print(paint("dry run, nothing written", "dim"))
+
 def cmd_list(args):
-    roots = browser_roots()
-    width = max(map(len, roots))
-    found = False
-    for name, root in roots.items():
-        if not os.path.isdir(root):
-            continue
-        profiles = find_profiles(root)
-        if not profiles:
-            continue
-        found = True
-        print(f"{name.ljust(width)}  {root}")
-        for pr in profiles:
-            print(f"{' ' * width}    -> {os.path.basename(pr)}  [{profile_kind(pr)}]")
-    if not found:
-        print("no known browsers found — point me at one with --root /path/to/user-data-dir")
+    rows = []
+    for name, root in browser_roots().items():
+        if os.path.isdir(root):
+            profiles = find_profiles(root)
+            if profiles:
+                rows.append((name, root, profiles))
+    if not rows:
+        print("no browsers found")
+        return
+    width = max(len(r[0]) for r in rows)
+    for name, root, profiles in rows:
+        print(f"{paint(name.ljust(width), 'bold')}  {paint(tilde(root), 'dim')}")
+        print(f"{' ' * width}  {' · '.join(os.path.basename(p) for p in profiles)}")
 
 def engine_line(e):
-
     if e["name"].lower() == e["keyword"].lower():
         return f"{e['keyword']} = {e['url']}"
     return f"{e['name']} | {e['keyword']} | {e['url']}"
@@ -754,8 +786,6 @@ def cmd_pull(args):
             if e["keyword"] not in have:
                 engines.append(e)
                 kept += 1
-        if kept:
-            print(f"kept {kept} engine(s) from existing config that the browser doesn't have")
 
     lines = [
         "# cobalt — generated by `cobalt pull`",
@@ -774,8 +804,10 @@ def cmd_pull(args):
     os.makedirs(os.path.dirname(out), exist_ok=True)
     with open(out, "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
-    print(f"✓ wrote {out} ({os.path.getsize(out)} bytes): "
-          f"{len(tree)} top-level bar items, {len(engines)} engines")
+    summary = f"{len(tree)} bar items · {len(engines)} engines"
+    if kept:
+        summary += f" ({kept} kept from config)"
+    print(f"{paint('wrote', 'green')} {tilde(out)}  {paint(summary, 'dim')}")
 
 def sync_enabled(profile):
     try:
@@ -790,58 +822,50 @@ def sync_enabled(profile):
 def cmd_push(args):
     tree, engines = parse_config(args.config)
     root, profiles = resolve_target(args)
-    print(f"config: {args.config}  ({len(engines)} engines)")
+    name = target_name(args, root)
     for p in profiles:
         kind = profile_kind(p)
-        label = f"{os.path.basename(root)} / {os.path.basename(p)} [{kind}]"
-        print(label + ":")
+        profile_heading(name, p)
+        actions, written = [], []
         if kind == "chromium":
             if engines:
                 wd = os.path.join(p, "Web Data")
                 backup(wd, args.dry)
                 actions = push_engines(p, engines, args.prune, args.dry)
-                for op, kw, url in actions:
-                    print(f"    {op} engine {kw:12} {url}")
-                if not actions:
-                    print(f"    = engines: no changes")
-                if args.dry:
-                    print(f"    · {wd} (dry run, not written)")
-                else:
-                    print(f"    ✓ wrote {wd} ({os.path.getsize(wd)} bytes)")
+                written.append("Web Data")
             bm = os.path.join(p, "Bookmarks")
             backup(bm, args.dry)
             created, renamed, removed = push_bookmarks(p, tree, args.dry)
+            written.append("Bookmarks")
         else:
             bm = os.path.join(p, "places.sqlite")
             backup(bm, args.dry)
             if engines:
                 actions = push_engines_ff(p, engines, args.prune, args.dry)
-                for op, kw, url in actions:
-                    print(f"    {op} engine {kw:12} {url}")
-                if not actions:
-                    print(f"    = engines: no changes")
             created, renamed, removed = push_bookmarks_ff(p, tree, args.dry)
-        print(f"    bar: {len(created)} added, {len(renamed)} renamed, {sum(count_urls(r) for r in removed)} urls removed")
-        for c in created:
-            print(f"    + bookmark {c['name']} -> {c.get('url', '')[:60]}")
-        for old, new in renamed:
-            print(f"    ~ renamed: {old} -> {new}")
+            written.append("places.sqlite")
+
+        changed = [(op, kw, url) for op, kw, url in actions if op != "="]
+        if engines:
+            same = len(actions) - len(changed)
+            summary = f"{len(changed)} changed · {same} unchanged" if changed else "no changes"
+            print(f"  {'engines':9}{paint(summary, 'dim')}")
+            print_changes(changed)
+
+        bar = [("+", c.get("name", "?"), c.get("url") or "folder") for c in created]
+        bar += [("~", old, f"→ {new}") for old, new in renamed]
         for r in removed:
             n = count_urls(r)
-            print(f"    - removed: {r.get('name', '?')}" +
-                  (f" ({n} url{'s' if n != 1 else ''})" if r.get("type") == "folder" else
-                   f" ({r.get('url', '?')[:60]})"))
+            detail = (f"folder, {n} url{'s' if n != 1 else ''}" if r.get("type") == "folder"
+                      else r.get("url", ""))
+            bar.append(("-", r.get("name", "?"), detail))
+        print(f"  {'bar':9}{paint(f'{len(bar)} changed' if bar else 'no changes', 'dim')}")
+        print_changes(bar)
         if removed and sync_enabled(p):
-            print("    ⚠ Chrome Sync is ON for bookmarks — the server may re-add these "
-                  "deleted items on next launch.")
-            print("      If they come back: chrome://settings/syncSetup → Manage sync → "
-                  "toggle Bookmarks off (or delete them once inside Chrome).")
-        if args.dry:
-            print(f"    · {bm} (dry run, not written)")
-        else:
-            print(f"    ✓ wrote {bm} ({os.path.getsize(bm)} bytes)")
-    if args.dry:
-        print("(dry run — nothing written)")
+            print(f"  {paint('! bookmark sync is on; removed items may come back', 'yellow')}")
+        if not args.dry and (bar or (engines and changed)):
+            print(f"  {paint('wrote', 'green')} {', '.join(written)}")
+    dry_footer(args.dry)
 
 def hex_to_skcolor(s):
     """'#7C4DFF' / '7C4DFF' / 'c4d' / '#7C4DFF80' -> (SkColor rgba int, '#RRGGBB', alpha)."""
@@ -860,14 +884,14 @@ def hex_to_skcolor(s):
 def skcolor_signed(v):
     return v - 0x100000000 if v & 0x80000000 else v
 
-def skcolor_describe(v):
-    """human-readable SkColor: hex + alpha note + signed decimal"""
+def color_text(v):
+    """'██ #RRGGBB' with a swatch in the actual color on a color terminal."""
     v &= 0xFFFFFFFF
-    a = (v >> 24) & 0xFF
-    out = f"#{(v >> 16) & 0xFF:02X}{(v >> 8) & 0xFF:02X}{v & 0xFF:02X}"
-    if a != 0xFF:
-        out += f" (alpha 0x{a:02X})"
-    return out + f" (signed {skcolor_signed(v)})"
+    r, g, b = (v >> 16) & 0xFF, (v >> 8) & 0xFF, v & 0xFF
+    text = f"#{r:02X}{g:02X}{b:02X}"
+    if sys.stdout.isatty() and not os.environ.get("NO_COLOR"):
+        return f"\033[38;2;{r};{g};{b}m██\033[0m {text}"
+    return text
 
 def browser_running(root):
     """presence of a singleton file in the user-data dir means the browser is up
@@ -884,59 +908,39 @@ def cmd_seed(args):
         try:
             hex_to_skcolor(args.browser)
         except ValueError:
-            if args.browser == "chrome":
-                hex_raw = DEFAULT_SEED  # no color given — fall back to the hardcoded default
-            else:
-                sys.exit(f"error: '{args.browser}' is not a hex color\n"
-                         "       usage: cobalt seed [browser] '#RRGGBB' [--profile <name>] [--root <dir>]\n"
-                         "       (quote the # — unquoted, the shell eats it as a comment)")
+            if args.browser in browser_roots() and args.browser != "chrome":
+                die(f"no color given (cobalt seed {args.browser} '#7C4DFF')")
+            if args.browser != "chrome":
+                die(f"'{args.browser}' is not a browser or a hex color (quote the #: '#7C4DFF')")
+            hex_raw = DEFAULT_SEED
         else:
             args.browser, hex_raw = "chrome", args.browser
 
     try:
-        rgba, hexnorm, alpha = hex_to_skcolor(hex_raw)
+        rgba, hexnorm, _ = hex_to_skcolor(hex_raw)
     except ValueError as e:
-        sys.exit(f"error: {e}\n"
-                 "       examples: '#7C4DFF', '7C4DFF', 'c4d', '#7C4DFF80' (quote the # in shells)")
+        die(f"{e} (quote the #: '#7C4DFF')")
     signed = skcolor_signed(rgba)
 
     # user_color2 is the secondary accent (icon colors); defaults to the primary.
     sec_raw = getattr(args, "secondary", None)
-    sec_signed, sec_hex = signed, hexnorm
+    sec_signed = signed
     if sec_raw:
         try:
-            sec_rgba, sec_hex, sec_alpha = hex_to_skcolor(sec_raw)
+            sec_rgba, _, _ = hex_to_skcolor(sec_raw)
         except ValueError as e:
-            sys.exit(f"error: --secondary: {e}\n"
-                     "       examples: '#B79CFF', 'B79CFF' (quote the # in shells)")
-        if sec_alpha != 0xFF:
-            print(f"  ⚠ --secondary alpha 0x{sec_alpha:02X} — non-opaque seeds are untested")
+            die(f"--secondary: {e}")
         sec_signed = skcolor_signed(sec_rgba)
 
     root, profiles = resolve_target(args)
+    name = target_name(args, root)
+    if browser_running(root) and not args.force:
+        die(f"{name} is running; quit it first (or --force)")
 
-    lock = browser_running(root)
-    if lock:
-        msg = (f"error: the browser looks like it's RUNNING ({lock} exists in {root})\n"
-               f"       it rewrites Preferences on exit and will clobber the seed.\n"
-               f"       quit it fully (cmd-Q, not just the window) and retry.")
-        if args.force:
-            print("⚠ --force: writing anyway — stale lock after a crash, or your call")
-        else:
-            sys.exit(msg)
-
-    print(f"seed color {hexnorm} -> SkColor 0x{rgba:08X} (signed {signed})")
-    if alpha != 0xFF:
-        print(f"  ⚠ alpha 0x{alpha:02X} — chrome's picker always writes FF; non-opaque seeds are untested")
-
-    wrote_any = False
     for p in profiles:
-        kind = profile_kind(p)
-        label = f"{os.path.basename(root)} / {os.path.basename(p)} [{kind or '?'}]"
-        print(label + ":")
-        if kind != "chromium":
-            print("    ✗ seed only works with chromium-family browsers — "
-                  "firefox profiles have no Preferences file. skipped")
+        profile_heading(name, p)
+        if profile_kind(p) != "chromium":
+            print(f"  {paint('skipped: not a chromium profile', 'dim')}")
             continue
         path = os.path.join(p, "Preferences")
         try:
@@ -944,11 +948,11 @@ def cmd_seed(args):
                 raw = f.read()
             prefs = json.loads(raw)
         except OSError as e:
-            sys.exit(f"    error: cannot read {path} ({e})")
+            die(f"can't read {path}: {e}")
         except ValueError as e:
-            sys.exit(f"    error: {path} is not valid JSON ({e}) — refusing to touch it")
+            die(f"{path} is not valid JSON: {e}")
         if not isinstance(prefs, dict):
-            sys.exit(f"    error: {path} is not a JSON object — refusing to touch it")
+            die(f"{path} is not a JSON object")
 
         browser = prefs.get("browser")
         if not isinstance(browser, dict):
@@ -957,37 +961,23 @@ def cmd_seed(args):
         if not isinstance(theme, dict):
             theme = browser["theme"] = {}   # MUST reattach: .get() default is an orphan dict
 
-        # ── report current state, verbosely, before changing anything ──
-        if "user_color2" in theme:
-            print(f"    current user_color2 : {skcolor_describe(theme['user_color2'])}")
-        else:
-            print("    current user_color2 : absent (no seed, or the theme extension wiped it)")
-        if "user_color" in theme:
-            print(f"    main accent user_color: {skcolor_describe(theme['user_color'])}")
-        if "saved_local_theme" in theme:
-            print("    saved_local_theme   : present — will be deleted (it outranks user_color2)")
-        else:
-            print("    saved_local_theme   : absent")
+        for label, key, new in (("primary", "user_color", signed),
+                                ("secondary", "user_color2", sec_signed)):
+            old = color_text(theme[key]) if key in theme else paint("none", "dim")
+            print(f"  {label:10} {old} {paint('→', 'dim')} {color_text(new)}")
         sync_sel = prefs.get("sync", {}).get("selected_types", {})
         if prefs.get("sync", {}).get("has_setup_completed") and sync_sel.get("themes", True):
-            print("    ⚠ chrome Sync is ON and includes themes — the account copy may stomp this seed")
+            print(f"  {paint('! theme sync is on; your account theme may override this', 'yellow')}")
 
+        if args.dry:
+            continue
         backup(path, args.dry)
-
         theme["user_color2"] = sec_signed
         theme["user_color"] = signed  # MAIN accent key — the old "inert legacy" claim was wrong (proven 2026-09-09)
-        theme.pop("saved_local_theme", None)
+        theme.pop("saved_local_theme", None)   # outranks user_color2
         acc = prefs.get("account_values", {}).get("browser", {}).get("theme")
         if isinstance(acc, dict):
             acc["user_color"] = signed
-            print("    mirrored into account_values.browser.theme.user_color")
-        else:
-            print("    account_values.browser.theme: not present — nothing to mirror")
-
-        if args.dry:
-            print(f"    · would set user_color = {hexnorm} (signed {signed}), "
-                  f"user_color2 = {sec_hex} (signed {sec_signed}) — dry run, not written")
-            continue
 
         indent = 2 if "\n" in raw.rstrip("\n") else None  # match the file's existing style
         tmp = path + ".cobalt-tmp"
@@ -999,143 +989,669 @@ def cmd_seed(args):
         except OSError as e:
             if os.path.exists(tmp):
                 os.unlink(tmp)
-            sys.exit(f"    error: cannot write {path} ({e})")
-        print(f"    ✓ user_color -> {hexnorm} (signed {signed})")
-        print(f"    ✓ user_color2 -> {sec_hex} (signed {sec_signed}), saved_local_theme cleared")
-        print(f"    ✓ wrote {path} ({os.path.getsize(path)} bytes), backup at {path}.cobalt-bak")
-        wrote_any = True
-
-    if args.dry:
-        print("(dry run — nothing written)")
-    elif wrote_any:
-        print(f"done. relaunch the browser — it re-reads Preferences (and theme manifests) at startup.")
-        print("note: loading/unloading the theme extension wipes user_color2 — re-run `seed` after.")
+            die(f"can't write {path}: {e}")
+        print(f"  {paint('wrote', 'green')} Preferences")
+    dry_footer(args.dry)
 
 def cmd_avatar(args):
     """replace every avatar PNG in a chromium user-data dir's Avatars/ folder."""
-    if sys.platform != "darwin":
-        print("⚠ cobalt avatar is only verified on macOS + google chrome — "
-              "continuing on this platform is untested")
     img = os.path.abspath(os.path.expanduser(args.image))
     if not os.path.isfile(img):
-        sys.exit(f"error: {img} does not exist")
+        die(f"{tilde(img)} does not exist")
     with open(img, "rb") as f:
         head = f.read(24)
     if head[:8] != b"\x89PNG\r\n\x1a\n":
-        sys.exit(f"error: {os.path.basename(img)} is not a PNG\n"
-                 "       avatar images must be exactly 192x192 PNG — no resizing is done here")
+        die(f"{os.path.basename(img)} is not a PNG")
     w, h = struct.unpack(">II", head[16:24])
     if (w, h) != (192, 192):
-        sys.exit(f"error: {os.path.basename(img)} is {w}x{h}, must be exactly 192x192\n"
-                 "       resize it first:\n"
-                 "         macOS: sips -z 192 192 in.png --out out.png\n"
-                 "         imagemagick: magick in.png -resize 192x192! out.png")
+        die(f"{os.path.basename(img)} is {w}x{h}, needs 192x192 "
+            f"(sips -z 192 192 in.png --out out.png)")
 
     root = (os.path.abspath(os.path.expanduser(args.root)) if args.root
             else browser_roots().get(args.browser))
     if not root or not os.path.isdir(root):
-        sys.exit(f"error: browser '{args.browser}' not found. Try `ls`, or pass --root.")
+        die(f"{args.browser} not found (see `cobalt ls`, or pass --root)")
+    name = target_name(args, root)
     av = os.path.join(root, "Avatars")
     if not os.path.isdir(av):
-        sys.exit(f"error: no Avatars/ folder under {root} — open the browser once, then retry")
-    targets = [f for f in sorted(os.listdir(av)) if f.lower().endswith(".png")]
+        die(f"no Avatars folder in {tilde(root)}; open {name} once first")
+    targets = [f for f in sorted(os.listdir(av)) if f.lower().endswith(".png")
+               and os.path.abspath(os.path.join(av, f)) != img]
     if not targets:
-        sys.exit(f"error: no PNGs in {av} — nothing to replace")
-    lock = browser_running(root)
-    if lock and not args.force:
-        sys.exit(f"error: the browser looks like it's RUNNING ({lock} exists in {root})\n"
-                 f"       it may re-download/rewrite the avatar cache on exit.\n"
-                 f"       quit it fully (cmd-Q) and retry, or pass --force")
+        die(f"no PNGs in {tilde(av)}")
+    if browser_running(root) and not args.force:
+        die(f"{name} is running; quit it first (or --force)")
 
-    print(f"image: {img} (192x192 PNG, {os.path.getsize(img)} bytes)")
     for p in find_profiles(root):
         try:
             with open(os.path.join(p, "Preferences"), encoding="utf-8") as f:
                 prof = json.load(f).get("profile", {})
             if prof.get("using_gaia_avatar"):
-                print(f"  ⚠ profile {os.path.basename(p)} uses a signed-in account picture "
-                      f"— it will not reflect this change")
+                print(paint(f"! {os.path.basename(p)} uses its Google account picture, "
+                            f"so it won't change", "yellow"))
         except (OSError, ValueError):
             pass
 
-    replaced = 0
-    for f in targets:
-        dst = os.path.join(av, f)
-        if os.path.abspath(dst) == img:
-            continue
-        if args.dry:
-            print(f"  · would replace: {f} ({os.path.getsize(dst)} bytes)")
-            continue
-        backup(dst, args.dry)
-        shutil.copy2(img, dst)
-        replaced += 1
-        print(f"  ✓ replaced: {f} (backup at {f}.cobalt-bak)")
-    if args.dry:
-        print(f"(dry run — {len(targets)} avatar(s) would be replaced)")
+    if not args.dry:
+        for f in targets:
+            dst = os.path.join(av, f)
+            backup(dst, args.dry)
+            shutil.copy2(img, dst)
+    verb = "would replace" if args.dry else "replaced"
+    print(f"{paint(verb, 'green')} {len(targets)} avatars in {paint(tilde(av), 'dim')}")
+
+# ── policy: extension allowlist + network lock (managed browser policy) ──────
+#
+# Managed policy is a root-owned file (Linux) or a configuration profile
+# (macOS) that the browser reads at startup and that overrides the profile.
+# A process running as you can't change it. What goes in it comes entirely
+# from ~/.config/cobalt.policy.
+
+DEFAULT_POLICY_CONFIG = os.environ.get(
+    "COBALT_POLICY", os.path.expanduser("~/.config/cobalt.policy"))
+POLICY_FILE_NAME = "cobalt-policy.json"
+POLICY_PROFILE_ID = "dev.cobalt.policy"
+POLICY_PROFILE_NAME = "cobalt browser policy"
+POLICY_PROFILE_PATH = os.path.expanduser("~/Library/Caches/cobalt/policy.mobileconfig")
+MAC_MANAGED_PREFS = "/Library/Managed Preferences"
+# written by the old mp35n/chrome-policy/apply-policy.sh; cleaned up on apply/remove
+LEGACY_LINUX_FILES = ("/etc/opt/chrome/policies/managed/mp35n-extensions.json",)
+
+# browser -> (macOS preference domain, Linux managed-policy dir).
+# None = not verified; cobalt refuses instead of guessing a path the browser
+# never reads (which would look installed but protect nothing).
+POLICY_TARGETS = {
+    "chrome":   ("com.google.Chrome",     "/etc/opt/chrome/policies/managed"),
+    "chromium": ("org.chromium.Chromium", "/etc/chromium/policies/managed"),
+    "helium":   ("net.imput.helium",      None),
+    "brave":    ("com.brave.Browser",     "/etc/brave/policies/managed"),
+    "edge":     ("com.microsoft.Edge",    "/etc/opt/edge/policies/managed"),
+}
+FIREFOX_FAMILY = {"firefox", "zen", "librewolf", "waterfox", "floorp"}
+
+# config switch -> (policy key, value when "yes")
+POLICY_SWITCHES = {
+    "BLOCK_EXTERNAL_EXTENSIONS": ("BlockExternalExtensions", True),
+    "BLOCK_PROXIES":             ("ProxyMode", "direct"),
+    "BLOCK_USER_CAS":            ("CAPlatformIntegrationEnabled", False),
+    "BLOCK_CUSTOM_DNS":          ("DnsOverHttpsMode", "off"),
+}
+WEBSTORE_UPDATE_URL = "https://clients2.google.com/service/update2/crx"
+# Preferences "location" values; 5 (component) and 10 (external component)
+# ship with the browser and are not subject to the policy.
+EXT_LOCATIONS = {1: "web store", 2: "external", 3: "external", 4: "unpacked",
+                 6: "external", 7: "policy", 8: "cmdline", 9: "policy"}
+
+def host_os():
+    if sys.platform == "darwin":
+        return "macos"
+    if sys.platform.startswith("linux"):
+        return "linux"
+    die(f"`cobalt policy` supports macOS and Linux, not {sys.platform}")
+
+def policy_read_env(path, required=True):
+    """KEY=VALUE lines. Parsed, never executed by a shell."""
+    if not os.path.isfile(path):
+        if not required:
+            return None
+        die(f"no policy config at {tilde(path)}")
+    vals = {}
+    with open(path, encoding="utf-8") as f:
+        for n, line in enumerate(f, 1):
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if "=" not in line:
+                die(f"{tilde(path)}:{n}: expected KEY=VALUE")
+            k, v = line.split("=", 1)
+            v = v.strip()
+            if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+                v = v[1:-1]
+            vals[k.strip()] = v
+    return vals
+
+def env_bool(env, key):
+    v = env.get(key, "no").strip().lower()
+    if v in ("yes", "true", "on", "1"):
+        return True
+    if v in ("no", "false", "off", "0", ""):
+        return False
+    die(f"{key}={v!r}: use yes or no")
+
+def policy_browsers(names, env, target_os):
+    names = names or env.get("BROWSERS", "chrome").replace(",", " ").split()
+    out = []
+    for b in names:
+        if b in FIREFOX_FAMILY:
+            die(f"{b}: Firefox policies aren't supported")
+        if b not in POLICY_TARGETS:
+            die(f"{b}: not supported ({', '.join(POLICY_TARGETS)})")
+        if target_os == "linux" and not POLICY_TARGETS[b][1]:
+            die(f"{b}: Linux policy path unknown")
+        if b not in out:
+            out.append(b)
+    if not out:
+        die("no browsers given and BROWSERS= is empty")
+    return out
+
+def chrome_ext_id(data):
+    """Extension ID: first 128 bits of sha256, nibbles 0-f -> a-p."""
+    import hashlib
+    return "".join(chr(ord("a") + int(c, 16)) for c in hashlib.sha256(data).hexdigest()[:32])
+
+def strip_jsonc(text):
+    """Chrome accepts // and /* */ comments and trailing commas in manifest.json."""
+    out, i, n, in_str = [], 0, len(text), False
+    while i < n:
+        c = text[i]
+        if in_str:
+            out.append(c)
+            if c == "\\" and i + 1 < n:
+                out.append(text[i + 1]); i += 2; continue
+            if c == '"':
+                in_str = False
+            i += 1
+        elif c == '"':
+            in_str = True; out.append(c); i += 1
+        elif text.startswith("//", i):
+            j = text.find("\n", i); i = n if j < 0 else j
+        elif text.startswith("/*", i):
+            j = text.find("*/", i + 2); i = n if j < 0 else j + 2
+        else:
+            out.append(c); i += 1
+    return re.sub(r",(\s*[}\]])", r"\1", "".join(out))
+
+def unpacked_ext_id(path):
+    """(id, problem). The browser hashes realpath(dir), unless manifest.json
+    has a "key", which then decides the ID."""
+    import base64
+    real = os.path.realpath(path)
+    manifest = os.path.join(real, "manifest.json")
+    by_path = chrome_ext_id(real.encode())
+    if not os.path.isdir(real):
+        return by_path, "folder missing"
+    if not os.path.isfile(manifest):
+        return by_path, "no manifest.json"
+    try:
+        with open(manifest, encoding="utf-8") as f:
+            m = json.loads(strip_jsonc(f.read()))
+    except Exception as e:
+        return by_path, f"manifest unreadable: {e}"
+    if m.get("key"):
+        try:
+            return chrome_ext_id(base64.b64decode(m["key"])), None
+        except Exception as e:
+            return None, f"bad key: {e}"
+    return by_path, None
+
+class PolicyConfig:
+    """Everything the config says, for one OS."""
+    def __init__(self, env, target_os):
+        self.labels = {}            # id -> human label
+        self.problems = {}          # id -> problem
+        webstore = [(k[len("WEBSTORE_"):].lower(), v) for k, v in env.items()
+                    if k.startswith("WEBSTORE_") and k != "WEBSTORE_MODE" and v]
+        for name, eid in webstore:
+            if not re.fullmatch(r"[a-p]{32}", eid):
+                die(f"WEBSTORE_{name.upper()}={eid!r} is not an extension ID")
+            self.labels[eid] = name
+        self.store_ids = {eid for _, eid in webstore}
+        self.store_mode = env.get("WEBSTORE_MODE", "allowed")
+        if self.store_mode not in ("allowed", "force_installed"):
+            die(f"WEBSTORE_MODE={self.store_mode!r}: use allowed or force_installed")
+        dirs = [p.strip() for p in env.get("UNPACKED_" + target_os.upper(), "").split(":") if p.strip()]
+        for d in dirs:
+            eid, problem = unpacked_ext_id(os.path.expanduser(os.path.expandvars(d)))
+            if eid is None:
+                die(f"{d}: {problem}")
+            if problem:
+                self.problems[eid] = problem
+            self.labels.setdefault(eid, d.rstrip("/"))
+        self.ids = list(self.labels)
+        self.switches = {k: env_bool(env, k) for k in POLICY_SWITCHES}
+
+    def build(self, locked):
+        """locked: everything not listed is blocked ("*"); that also disables
+        Load unpacked and Reload, allowlist or not. open: only the listed IDs
+        get settings, nothing blocked by default, so Load unpacked works."""
+        settings = {"*": {"installation_mode": "blocked"}} if locked else {}
+        for eid in self.ids:
+            if eid in self.store_ids and self.store_mode == "force_installed":
+                settings[eid] = {"installation_mode": "force_installed",
+                                 "update_url": WEBSTORE_UPDATE_URL}
+            else:
+                settings[eid] = {"installation_mode": "allowed"}
+        policy = {"ExtensionSettings": settings}
+        if locked:
+            policy["ExtensionInstallBlocklist"] = ["*"]
+            policy["ExtensionInstallAllowlist"] = list(self.ids)
+        for switch, (key, value) in POLICY_SWITCHES.items():
+            if self.switches[switch]:
+                policy[key] = value
+        return policy
+
+# ── reading a policy back in plain words ──
+
+def ext_policy_view(pol):
+    """(mode, {id: installation_mode}) for an installed policy dict."""
+    es = pol.get("ExtensionSettings") if isinstance(pol.get("ExtensionSettings"), dict) else {}
+    star = (es.get("*") or {}).get("installation_mode")
+    locked = star == "blocked" or "*" in (pol.get("ExtensionInstallBlocklist") or [])
+    per_id = {k: (v or {}).get("installation_mode", "allowed") for k, v in es.items() if k != "*"}
+    for eid in pol.get("ExtensionInstallAllowlist") or []:
+        per_id.setdefault(eid, "allowed")
+    for eid in pol.get("ExtensionInstallForcelist") or []:
+        per_id[eid.split(";")[0]] = "force_installed"
+    if locked:
+        mode = "locked"
+    elif per_id or es:
+        mode = "open"
     else:
-        print(f"done. {replaced} avatar(s) replaced — relaunch the browser to see it.\n"
-              f"note: a chrome update rewrites the bundle AND may re-download the avatar "
-              f"cache; re-run if the old face ever comes back.")
+        mode = "none"
+    return mode, per_id
+
+def ext_allowed(eid, mode, per_id):
+    m = per_id.get(eid)
+    if m in ("allowed", "force_installed", "normal_installed"):
+        return True
+    if m in ("blocked", "removed"):
+        return False
+    return mode != "locked"
+
+# ── Linux: a root-owned JSON file in each browser's managed-policy dir ──
+
+def linux_dirs(browsers):
+    return list(dict.fromkeys(POLICY_TARGETS[b][1] for b in browsers))
+
+def linux_install(policy, browsers):
+    import subprocess
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+        json.dump(policy, f, indent=2); f.write("\n")
+        tmp = f.name
+    try:
+        for d in linux_dirs(browsers):
+            dest = os.path.join(d, POLICY_FILE_NAME)
+            subprocess.run(["sudo", "install", "-d", "-m", "0755", "-o", "root", "-g", "root", d], check=True)
+            subprocess.run(["sudo", "install", "-m", "0644", "-o", "root", "-g", "root", tmp, dest], check=True)
+            print(f"  {paint('wrote', 'green')} {dest}")
+            for old in LEGACY_LINUX_FILES:
+                if os.path.dirname(old) == d and os.path.exists(old):
+                    subprocess.run(["sudo", "rm", "-f", old], check=True)
+                    print(f"  {paint('removed', 'dim')} {old}")
+    finally:
+        os.unlink(tmp)
+
+def linux_remove(browsers):
+    import subprocess
+    for d in linux_dirs(browsers):
+        for p in [os.path.join(d, POLICY_FILE_NAME)] + \
+                 [o for o in LEGACY_LINUX_FILES if os.path.dirname(o) == d]:
+            if os.path.exists(p):
+                subprocess.run(["sudo", "rm", "-f", p], check=True)
+                print(f"  {paint('removed', 'green')} {p}")
+
+def linux_installed(browser):
+    """[(path, dict or error)]: every managed *.json the browser reads."""
+    d = POLICY_TARGETS[browser][1]
+    out = []
+    if not d or not os.path.isdir(d):
+        return out
+    for name in sorted(os.listdir(d)):
+        if name.endswith(".json"):
+            p = os.path.join(d, name)
+            try:
+                with open(p, encoding="utf-8") as f:
+                    out.append((p, json.load(f)))
+            except (OSError, ValueError) as e:
+                out.append((p, f"unreadable: {e}"))
+    return out
+
+# ── macOS: one configuration profile, one payload per preference domain ──
+# macOS 27 has no `profiles install`, so the profile is opened and you
+# approve it in System Settings. macOS then writes
+# /Library/Managed Preferences/<domain>.plist, which the browser reads. A
+# hand-placed plist there has no profile record behind it and gets pruned.
+
+def mac_domains(browsers):
+    return list(dict.fromkeys(POLICY_TARGETS[b][0] for b in browsers))
+
+def mac_profile_name(locked):
+    return POLICY_PROFILE_NAME + ("" if locked else " (OPEN, dev)")
+
+def mac_profile(policy, browsers, locked):
+    content = []
+    for dom in mac_domains(browsers):
+        ident = f"{POLICY_PROFILE_ID}.{dom}"
+        inner = {"PayloadType": dom,
+                 "PayloadIdentifier": ident,
+                 "PayloadUUID": str(uuid.uuid5(uuid.NAMESPACE_URL, ident)).upper(),
+                 "PayloadVersion": 1,
+                 "PayloadDisplayName": f"{dom} policy"}
+        inner.update(policy)
+        content.append(inner)
+    return {"PayloadContent": content,
+            "PayloadType": "Configuration",
+            "PayloadIdentifier": POLICY_PROFILE_ID,
+            "PayloadUUID": str(uuid.uuid5(uuid.NAMESPACE_URL, POLICY_PROFILE_ID)).upper(),
+            "PayloadVersion": 1,
+            "PayloadScope": "System",
+            "PayloadDisplayName": mac_profile_name(locked),
+            "PayloadOrganization": "cobalt",
+            "PayloadDescription": "Browser extension allowlist and network lock for: "
+                                  + ", ".join(browsers),
+            "PayloadRemovalDisallowed": False}
+
+def mac_install(policy, browsers, locked):
+    import plistlib, subprocess
+    os.makedirs(os.path.dirname(POLICY_PROFILE_PATH), exist_ok=True)
+    with open(POLICY_PROFILE_PATH, "wb") as f:
+        plistlib.dump(mac_profile(policy, browsers, locked), f)
+    subprocess.run(["plutil", "-lint", "-s", POLICY_PROFILE_PATH], check=True)
+    subprocess.run(["open", POLICY_PROFILE_PATH], check=False)
+    print(f"  approve {paint(mac_profile_name(locked), 'bold')} in System Settings › General › Device Management")
+
+def mac_installed(browser):
+    """[(path, dict or error)] for the domain's managed prefs (system and per-user)."""
+    import plistlib
+    dom = POLICY_TARGETS[browser][0]
+    candidates = [os.path.join(MAC_MANAGED_PREFS, dom + ".plist")]
+    try:
+        for user in sorted(os.listdir(MAC_MANAGED_PREFS)):
+            if os.path.isdir(os.path.join(MAC_MANAGED_PREFS, user)):
+                candidates.append(os.path.join(MAC_MANAGED_PREFS, user, dom + ".plist"))
+    except OSError:
+        pass
+    out = []
+    for p in candidates:
+        if os.path.exists(p):
+            try:
+                with open(p, "rb") as f:
+                    out.append((p, plistlib.load(f)))
+            except Exception as e:
+                out.append((p, f"unreadable: {e}"))
+    return out
+
+def installed_policy(browser):
+    return mac_installed(browser) if host_os() == "macos" else linux_installed(browser)
+
+def merged_policy(files):
+    """What the browser actually applies when several files exist."""
+    merged = {}
+    for _, pol in files:
+        if isinstance(pol, dict):
+            merged.update(pol)
+    return merged
+
+def installed_extensions(browser):
+    """{(profile, id): (where, name)} for user-installed extensions."""
+    import glob
+    base = browser_roots().get(browser)
+    found = {}
+    if not base or not os.path.isdir(base):
+        return None
+    for f in glob.glob(base + "/*/Secure Preferences") + glob.glob(base + "/*/Preferences"):
+        try:
+            with open(f, encoding="utf-8") as fh:
+                prefs = json.load(fh)
+        except Exception:
+            continue
+        profile = os.path.basename(os.path.dirname(f))
+        for eid, v in prefs.get("extensions", {}).get("settings", {}).items():
+            if isinstance(v, dict) and v.get("location") in EXT_LOCATIONS:
+                name = (v.get("manifest") or {}).get("name") or os.path.basename(v.get("path", "")) or "?"
+                found[(profile, eid)] = (EXT_LOCATIONS[v["location"]], name)
+    return found
+
+NET_LABELS = (("BLOCK_PROXIES", "proxies"), ("BLOCK_USER_CAS", "user CAs"),
+              ("BLOCK_CUSTOM_DNS", "custom DNS"), ("BLOCK_EXTERNAL_EXTENSIONS", "ext drop-ins"))
+MODE_WORDS = {"locked": ("locked", "green"), "open": ("open", "yellow"), "none": ("no policy", "red")}
+
+def blocking_line(pol):
+    items = []
+    for switch, label in NET_LABELS:
+        key, value = POLICY_SWITCHES[switch]
+        if pol.get(key) == value:
+            items.append(paint("✓ " + label, "green"))
+        elif key in pol:
+            items.append(paint("✗ " + label, "red"))
+        else:
+            items.append(paint("· " + label, "dim"))
+    return "  ".join(items)
+
+def print_rows(rows, ind="    "):
+    """rows: (mark, color, name, detail, detail_color)"""
+    width = max((len(r[2]) for r in rows), default=0)
+    for mark, color, name, detail, dcolor in rows:
+        print(f"{ind}{paint(mark, color)} {name.ljust(width)}  {paint(detail, dcolor)}")
+
+def policy_diff(pol, want):
+    """Names of what differs between an installed policy and the config's."""
+    diffs = []
+    have_mode, have_ids = ext_policy_view(pol)
+    want_mode, want_ids = ext_policy_view(want)
+    if have_mode != want_mode:
+        diffs.append(f"mode {have_mode}")
+    if set(have_ids) != set(want_ids):
+        diffs.append("allowlist")
+    for switch, label in NET_LABELS:
+        key = POLICY_SWITCHES[switch][0]
+        if pol.get(key) != want.get(key):
+            diffs.append(label)
+    return diffs
+
+def status_rows(mode, per_id, cfg, installed):
+    inst = {}
+    for (_, eid), (where, name) in (installed or {}).items():
+        inst.setdefault(eid, (where, name))
+    rows = []
+    for eid, m in per_id.items():
+        where, name = inst.get(eid, (None, None))
+        label = name or (cfg.labels.get(eid) if cfg else None) or eid
+        problem = cfg.problems.get(eid) if cfg else None
+        if m in ("blocked", "removed"):
+            rows.append(("✗", "red", label, "blocked", "red"))
+        elif problem:
+            rows.append(("!", "yellow", label, problem, "yellow"))
+        elif where:
+            rows.append(("✓", "green", label, where + (", forced" if m == "force_installed" else ""), "dim"))
+        else:
+            rows.append(("·", "dim", label, "not installed", "dim"))
+    for eid, (where, name) in inst.items():
+        if eid in per_id:
+            continue
+        if mode == "locked":
+            rows.append(("✗", "red", name, f"{where}, blocked", "red"))
+        else:
+            rows.append(("✓", "green", name, where, "dim"))
+    return rows
+
+def policy_status(args):
+    target_os = host_os()
+    env = policy_read_env(args.policy, required=False)
+    cfg = PolicyConfig(env, target_os) if env is not None else None
+    wanted = env.get("BROWSERS", "chrome").replace(",", " ").split() if env is not None else []
+    want_pol = cfg.build(True) if cfg else None
+
+    first = True
+    for b in POLICY_TARGETS:
+        unknown = target_os == "linux" and not POLICY_TARGETS[b][1]
+        files = [] if unknown else installed_policy(b)
+        installed = installed_extensions(b)
+        if not files and installed is None and b not in wanted:
+            continue
+        if not first:
+            print()
+        first = False
+        pol = merged_policy(files)
+        mode, per_id = ext_policy_view(pol)
+        word, color = MODE_WORDS[mode] if files else ("no policy", "red")
+        if unknown:
+            word, color = "unsupported on linux", "dim"
+
+        if not cfg or unknown:
+            sync = ""
+        elif b in wanted and files:
+            diffs = policy_diff(pol, want_pol)
+            sync = paint("differs: " + ", ".join(diffs), "yellow") if diffs else paint("matches config", "dim")
+        elif b in wanted:
+            sync = paint("not applied", "yellow")
+        else:
+            sync = paint("not in BROWSERS", "dim") if files else ""
+        print(f"{paint(b.ljust(9), 'bold')}{paint(word, color, 'bold')}   {sync}".rstrip())
+        rows = status_rows(mode, per_id, cfg, installed)
+        if rows:
+            print_rows(rows)
+        if files:
+            print(f"    {blocking_line(pol)}")
+
+def cmd_policy(args):
+    if args.action == "status":
+        return policy_status(args)
+    target_os = args.os or host_os()
+    if args.os and not (args.action == "apply" and args.dry):
+        die("--os only works with `apply --dry`")
+    env = policy_read_env(args.policy)
+    browsers = policy_browsers(args.browsers, env, target_os)
+
+    if args.action == "remove":
+        if target_os == "linux":
+            linux_remove(browsers)
+        else:
+            print(f"remove {paint(POLICY_PROFILE_NAME, 'bold')} in "
+                  f"System Settings › General › Device Management")
+        return
+
+    cfg = PolicyConfig(env, target_os)
+    locked, opened = cfg.build(True), cfg.build(False)
+
+    if args.action == "apply":
+        title = "dry run" if args.dry else "apply"
+        print(f"{paint(title, 'bold')}  {', '.join(browsers)}  {paint(target_os, 'dim')}")
+        rows = []
+        for eid in cfg.ids:
+            kind = "web store" if eid in cfg.store_ids else "unpacked"
+            if eid in cfg.problems:
+                rows.append(("!", "yellow", cfg.labels[eid], cfg.problems[eid], "yellow"))
+            else:
+                rows.append(("✓", "green", cfg.labels[eid], kind, "dim"))
+        print_rows(rows)
+        print(f"    {paint('✗ everything else', 'red')}")
+        print(f"    {blocking_line(locked)}")
+        if args.dry:
+            return
+        print()
+        (linux_install(locked, browsers) if target_os == "linux"
+         else mac_install(locked, browsers, True))
+        return
+
+    # dev: open, let you Load unpacked / Reload, then lock again no matter what
+    import signal
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    install = (linux_install if target_os == "linux"
+               else lambda pol, br: mac_install(pol, br, pol is locked))
+    print(f"{paint('open', 'yellow', 'bold')}  {', '.join(browsers)}")
+    install(opened, browsers)
+    print(f"  reload {paint('chrome://policy', 'cyan')}, then load or reload in "
+          f"{paint('chrome://extensions', 'cyan')}")
+    try:
+        input(f"  {paint('enter', 'bold')} to lock ")
+    except (EOFError, KeyboardInterrupt):
+        print()
+    finally:
+        print(f"{paint('locked', 'green', 'bold')}  {', '.join(browsers)}")
+        install(locked, browsers)
+
+class HelpFormatter(argparse.RawDescriptionHelpFormatter):
+    def __init__(self, prog):
+        super().__init__(prog, max_help_position=26,
+                         width=min(100, shutil.get_terminal_size().columns))
+
+def subcommand(sub, name, usage, description, aliases=()):
+    p = sub.add_parser(name, aliases=list(aliases), usage=usage, description=description,
+                       formatter_class=HelpFormatter, add_help=False)
+    p.add_argument("-h", "--help", action="help", help=argparse.SUPPRESS)
+    return p
+
+def target_args(p, browser=True):
+    if browser:
+        p.add_argument("browser", nargs="?", default="chrome", help=argparse.SUPPRESS)
+    p.add_argument("--profile", metavar="NAME", help="one profile, e.g. Default")
+    p.add_argument("--all", dest="all_profiles", action="store_true", help="every profile")
+    p.add_argument("--root", metavar="DIR", help="user-data dir of a browser not in `cobalt ls`")
 
 def main(argv=None):
     ap = argparse.ArgumentParser(
-        prog="cobalt",
-        description="bookmarks bar & omnibox keyword engines from one config file")
-    ap.add_argument("--config", default=DEFAULT_CONFIG, help=f"(default: {DEFAULT_CONFIG})")
-    sub = ap.add_subparsers(dest="cmd", required=True)
+        prog="cobalt", usage="cobalt <command> [options]", add_help=False,
+        formatter_class=HelpFormatter,
+        description=(
+            "bookmarks, search engines, theme and policy for your browsers\n"
+            "\n"
+            "commands:\n"
+            "  ls                      list browsers and profiles\n"
+            "  push [browser]          write cobalt.conf into a browser\n"
+            "  pull [browser]          write a browser's bar and engines into cobalt.conf\n"
+            "  seed [browser] [color]  set the theme accent color\n"
+            "  avatar <png> [browser]  replace the profile avatar\n"
+            "  policy <action>         extension allowlist and network lock\n"
+            "\n"
+            "browser defaults to chrome. `cobalt <command> -h` for options."))
+    ap.add_argument("-h", "--help", action="help", help=argparse.SUPPRESS)
+    ap.add_argument("--config", default=DEFAULT_CONFIG, metavar="FILE",
+                    help=f"bookmarks config (default {tilde(DEFAULT_CONFIG)})")
+    sub = ap.add_subparsers(dest="cmd", required=True, metavar="<command>", help=argparse.SUPPRESS)
 
-    sub.add_parser("ls", aliases=["list"], help="list detected browsers/profiles")
+    subcommand(sub, "ls", "cobalt ls", "list browsers and profiles", aliases=["list"])
 
-    p_push = sub.add_parser("push", help="apply config -> browser (bar made to match exactly)")
-    p_push.add_argument("browser", nargs="?", default="chrome")
-    p_push.add_argument("--root", help="user-data dir of any Chromium fork")
-    p_push.add_argument("--profile", help="target one profile (e.g. 'Profile 7', 'Default')")
-    p_push.add_argument("--prune", action="store_true",
-                        help="delete engine rows we manage that are no longer in config")
-    p_push.add_argument("--all", dest="all_profiles", action="store_true",
-                        help="apply to every profile (default asks you to pick)")
-    p_push.add_argument("--dry", action="store_true")
+    p = subcommand(sub, "push", "cobalt push [browser] [options]",
+                   "write cobalt.conf into a browser's bookmarks bar and search engines")
+    target_args(p)
+    p.add_argument("--prune", action="store_true", help="delete engines cobalt added that left the config")
+    p.add_argument("--dry", action="store_true", help="show changes, write nothing")
 
-    p_pull = sub.add_parser("pull", help="browser -> config (exact nesting/order)")
-    p_pull.add_argument("browser", nargs="?", default="chrome")
-    p_pull.add_argument("--root", help="user-data dir of any Chromium fork")
-    p_pull.add_argument("--profile", help="read one profile")
-    p_pull.add_argument("--all", dest="all_profiles", action="store_true",
-                        help="merge from every profile (default asks you to pick)")
-    p_pull.add_argument("-o", "--out", help="write here instead of the default config path")
+    p = subcommand(sub, "pull", "cobalt pull [browser] [options]",
+                   "write a browser's bookmarks bar and search engines into cobalt.conf")
+    target_args(p)
+    next(x for x in p._actions if x.dest == "all_profiles").help = "with several profiles, read the first"
+    p.add_argument("-o", "--out", metavar="FILE", help="write here instead of the config")
 
-    p_seed = sub.add_parser("seed",
-                            help="set the theme seed color(s) (user_color + secondary user_color2) in a Chromium profile")
-    p_seed.add_argument("--secondary", metavar="HEX",
-                        help="distinct secondary accent for user_color2 (default: same as the seed)")
-    p_seed.add_argument("browser", nargs="?", default="chrome",
-                        help="target browser (default: chrome)")
-    p_seed.add_argument("hex_color", nargs="?",
-                        help=f"seed color: '#7C4DFF', '7C4DFF', 'c4d' — QUOTE the # in shells "
-                             f"(default: {DEFAULT_SEED})")
-    p_seed.add_argument("--root", help="user-data dir of any Chromium fork")
-    p_seed.add_argument("--profile", help="target one profile (e.g. 'Default', 'Profile 7')")
-    p_seed.add_argument("--all", dest="all_profiles", action="store_true",
-                        help="apply to every profile (default asks you to pick)")
-    p_seed.add_argument("--force", action="store_true",
-                        help="write even if the browser appears to be running")
-    p_seed.add_argument("--dry", action="store_true")
+    p = subcommand(sub, "seed", "cobalt seed [browser] [color] [options]",
+                   f"set the theme accent color (default {DEFAULT_SEED}); quote the #")
+    p.add_argument("browser", nargs="?", default="chrome", help=argparse.SUPPRESS)
+    p.add_argument("hex_color", nargs="?", help=argparse.SUPPRESS)
+    target_args(p, browser=False)
+    p.add_argument("--secondary", metavar="COLOR", help="separate icon color (default: same)")
+    p.add_argument("--force", action="store_true", help="write even if the browser is running")
+    p.add_argument("--dry", action="store_true", help="show changes, write nothing")
 
-    p_avatar = sub.add_parser("avatar",
-                              help="replace every avatar PNG in a chromium Avatars/ folder "
-                                   "with one 192x192 PNG (toolbar profile icon). "
-                                   "macOS + google chrome only (verified combo)")
-    p_avatar.add_argument("image", help="path to a 192x192 PNG — exact, no resizing is done")
-    p_avatar.add_argument("browser", nargs="?", default="chrome",
-                          help="target browser (default: chrome; only chrome verified)")
-    p_avatar.add_argument("--root", help="user-data dir of any Chromium fork (macOS paths only)")
-    p_avatar.add_argument("--force", action="store_true",
-                          help="write even if the browser appears to be running")
-    p_avatar.add_argument("--dry", action="store_true")
+    p = subcommand(sub, "avatar", "cobalt avatar <png> [browser] [options]",
+                   "replace every profile avatar with one 192x192 PNG")
+    p.add_argument("image", help=argparse.SUPPRESS)
+    p.add_argument("browser", nargs="?", default="chrome", help=argparse.SUPPRESS)
+    p.add_argument("--root", metavar="DIR", help="user-data dir of a browser not in `cobalt ls`")
+    p.add_argument("--force", action="store_true", help="write even if the browser is running")
+    p.add_argument("--dry", action="store_true", help="show changes, write nothing")
+
+    p = subcommand(sub, "policy", "cobalt policy <action> [browsers] [options]",
+                   "extension allowlist and network lock, from cobalt.policy\n"
+                   "\n"
+                   "actions:\n"
+                   "  status   what every browser has right now\n"
+                   "  apply    install the policy\n"
+                   "  dev      unlock so Load unpacked works, lock again on Enter\n"
+                   "  remove   uninstall\n"
+                   "\n"
+                   f"browsers: {' '.join(POLICY_TARGETS)} (default BROWSERS= in cobalt.policy)")
+    p.add_argument("action", choices=["status", "apply", "dev", "remove"],
+                   metavar="<action>", help=argparse.SUPPRESS)
+    p.add_argument("browsers", nargs="*", help=argparse.SUPPRESS)
+    p.add_argument("--dry", action="store_true", help="with apply: show it, install nothing")
+    p.add_argument("--os", choices=["linux", "macos"], metavar="OS", help="with apply --dry: preview linux or macos")
+    p.add_argument("--policy", default=DEFAULT_POLICY_CONFIG, metavar="FILE",
+                   help=f"default {tilde(DEFAULT_POLICY_CONFIG)}")
 
     args = ap.parse_args(argv)
     {"ls": cmd_list, "list": cmd_list, "push": cmd_push, "pull": cmd_pull,
-     "seed": cmd_seed, "avatar": cmd_avatar}[args.cmd](args)
+     "seed": cmd_seed, "avatar": cmd_avatar, "policy": cmd_policy}[args.cmd](args)
 
 if __name__ == "__main__":
     main()
