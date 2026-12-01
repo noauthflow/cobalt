@@ -129,6 +129,10 @@ units into `/usr/local/lib/systemd/system/`, and copy `mp35n.portal` into
 9. **Restarts `xdg-desktop-portal`.** The portal rereads the descriptor and
    `portals.conf`. Without this, Chrome can still get the old/no backend.
 
+   The polkit rule `/etc/polkit-1/rules.d/50-mp35n.rules` lets you freeze
+   and thaw (nothing else) your own `session-N.scope` units, checked with
+   `loginctl`; the daemon does that during each key delivery.
+
 10. **Starts the daemon.** `sudo systemctl daemon-reload`, enables and
     restarts `mp35n.socket` and `mp35n.service`, waits for the daemon, then
     restarts `xdg-desktop-portal` so it sees the backend on the bus.
@@ -157,8 +161,11 @@ units into `/usr/local/lib/systemd/system/`, and copy `mp35n.portal` into
     35 init          # create the vault
     35 run           # normal Chrome launch
 
-`35 init` prompts for a master password, generates a random 32-byte secret,
-and writes `~/.config/35vault.json`. `35 run` unlocks, launches and authorizes Chrome,
+`35 init` prompts for a master password (12+ characters), generates a
+random 32-byte secret, and writes `~/.config/35vault.json` (0600, scrypt
+N=2^17). A vault made with weaker parameters is resealed on the next
+unlock. `install.sh` also sets an existing vault to 0600 and warns if
+`kernel.yama.ptrace_scope` is below 2. `35 run` unlocks, launches and authorizes Chrome,
 waits for the portal delivery, and the vault locks itself after it.
 
 Check it:

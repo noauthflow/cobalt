@@ -58,11 +58,17 @@ case "$OS" in linux|macos) ;; *) echo "--os must be linux or macos" >&2; exit 2 
 
 LINUX_DIR="/etc/opt/chrome/policies/managed"
 LINUX_DEST="$LINUX_DIR/mp35n-extensions.json"
+# Linux: unpacked extensions are loaded from root-owned copies here. Their ID
+# is a hash of the folder path, not the code, so an allowlisted folder you can
+# write would let anything running as you swap in an extension that reads
+# every cookie. Re-run this script after editing an extension's source.
+EXT_ROOT="/usr/local/share/mp35n/extensions"
 
 if [ "$MODE" = remove ]; then
 	if [ "$OS" = linux ]; then
 		sudo rm -f "$LINUX_DEST"
-		echo "removed $LINUX_DEST"
+		sudo rm -rf "$EXT_ROOT"
+		echo "removed $LINUX_DEST and $EXT_ROOT"
 	else
 		echo "macOS: remove the profile in System Settings"
 		echo "  General -> Device Management -> mp35n Chrome policy -> Remove"
@@ -75,10 +81,10 @@ fi
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
-python3 - "$ENV_FILE" "$OS" "$TMP" <<'PY'
+python3 -I - "$ENV_FILE" "$OS" "$TMP" "$EXT_ROOT" <<'PY'
 import base64, glob, hashlib, json, os, plistlib, re, sys
 
-env_file, target_os, out_dir = sys.argv[1:4]
+env_file, target_os, out_dir, ext_root = sys.argv[1:5]
 
 def expand(s):
     return os.path.expanduser(os.path.expandvars(s.strip()))
@@ -125,25 +131,27 @@ def strip_jsonc(text):
             out.append(c); i += 1
     return re.sub(r",(\s*[}\]])", r"\1", "".join(out))
 
-def unpacked_id(path):
+def unpacked_id(path, load_from=None):
     """(id, how, problem). Chrome resolves the directory with realpath()
-    before hashing it; a manifest "key" overrides the path."""
+    before hashing it; a manifest "key" overrides the path. load_from: the
+    folder Chrome will actually load it from (the root-owned copy)."""
     real = os.path.realpath(path)
+    loaded = load_from or real
     manifest = os.path.join(real, "manifest.json")
     if not os.path.isdir(real):
-        return chrome_id(real.encode()), "path", "directory missing"
+        return chrome_id(loaded.encode()), "path", "directory missing"
     if not os.path.isfile(manifest):
-        return chrome_id(real.encode()), "path", "no manifest.json"
+        return chrome_id(loaded.encode()), "path", "no manifest.json"
     try:
         m = json.loads(strip_jsonc(open(manifest, encoding="utf-8").read()))
     except Exception as e:
-        return chrome_id(real.encode()), "path", f"manifest unreadable: {e}"
+        return chrome_id(loaded.encode()), "path", f"manifest unreadable: {e}"
     if m.get("key"):
         try:
             return chrome_id(base64.b64decode(m["key"])), "manifest key", None
         except Exception as e:
             return None, "manifest key", f"bad key: {e}"
-    return chrome_id(real.encode()), "path", None
+    return chrome_id(loaded.encode()), "path", None
 
 env = read_env(env_file)
 webstore = [(k[len("WEBSTORE_"):].lower(), v) for k, v in env.items()
@@ -163,13 +171,33 @@ if (target_os == "linux") != sys.platform.startswith("linux"):
 for name, eid in webstore:
     allowed.append((eid, name))
     print(f"  {eid}  web store     {name}")
+copies = []  # (source, root-owned copy) on Linux
 for d in dirs:
-    eid, how, problem = unpacked_id(d)
+    load_from = None
+    if target_os == "linux":
+        real = os.path.realpath(d)
+        if not os.path.isdir(real):
+            # an allowlisted path that does not exist is one anybody
+            # running as you can create
+            sys.exit(f"ERROR {d}: directory missing; remove it from {key} "
+                     f"in {os.path.basename(env_file)}")
+        load_from = os.path.join(ext_root, os.path.basename(real.rstrip("/")))
+        if any(dest == load_from for _, dest in copies):
+            sys.exit(f"ERROR {d}: another folder is also named "
+                     f"{os.path.basename(load_from)}; rename one")
+        copies.append((real, load_from))
+    eid, how, problem = unpacked_id(d, load_from)
     if eid is None:
         print(f"  ERROR {d}: {problem}"); sys.exit(1)
-    allowed.append((eid, d))
+    allowed.append((eid, load_from or d))
     note = f"   <-- WARNING: {problem}" if problem else ""
-    print(f"  {eid}  unpacked/{how:4}  {d}{note}")
+    shown = f"{d} -> {load_from}" if load_from else d
+    print(f"  {eid}  unpacked/{how:4}  {shown}{note}")
+with open(os.path.join(out_dir, "copies.tsv"), "w") as f:
+    for src, dest in copies:
+        if "\t" in src or "\n" in src:
+            sys.exit(f"ERROR {src}: tab or newline in path")
+        f.write(f"{src}\t{dest}\n")
 
 ids = []
 for eid, _ in allowed:
@@ -276,6 +304,25 @@ if [ "$MODE" = dry ]; then
 	exit 0
 fi
 
+# install_copies: (re)create the root-owned copies of the unpacked extensions
+# (Linux). Owned by root, not writable by you, no .git, symlinks resolved.
+install_copies() {
+	[ -s "$TMP/copies.tsv" ] || return 0
+	sudo install -d -m 0755 -o root -g root /usr/local/share/mp35n "$EXT_ROOT"
+	while IFS=$'\t' read -r src dest; do
+		new="$dest.new"
+		sudo rm -rf "$new"
+		sudo install -d -m 0755 -o root -g root "$new"
+		tar -C "$src" -h --exclude=.git -cf - . \
+			| sudo tar -C "$new" --no-same-owner --no-same-permissions -xf -
+		sudo chown -R root:root "$new"
+		sudo chmod -R u=rwX,go=rX "$new"
+		sudo rm -rf "$dest"
+		sudo mv "$new" "$dest"
+		echo "copied $src -> $dest"
+	done < "$TMP/copies.tsv"
+}
+
 # install_policy <name>: copy $TMP/<name>.json into place as root (Linux)
 install_policy() {
 	sudo install -d -m 0755 -o root -g root "$LINUX_DIR"
@@ -312,11 +359,13 @@ if [ "$MODE" = dev ]; then
 	}
 	trap lock_again EXIT
 	trap 'exit 130' INT TERM
+	install_copies
 	echo "--- OPEN policy: extensions are NOT restricted until this finishes"
 	install_policy policy-open
 	echo
 	echo "1. chrome://policy -> Reload policies"
-	echo "2. chrome://extensions -> Load unpacked -> pick the folders listed above"
+	echo "2. chrome://extensions -> remove copies loaded from your own folders,"
+	echo "   then Load unpacked -> pick the folders under $EXT_ROOT"
 	read -r -p "3. press Enter to lock again " _ || true
 	exit 0
 fi
@@ -330,6 +379,7 @@ if [ "$OS" = macos ]; then
 fi
 
 echo "--- installed"
+install_copies
 install_policy policy
 echo
 echo "Restart Chrome, or open chrome://policy -> Reload policies, and check"

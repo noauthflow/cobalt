@@ -33,6 +33,29 @@ The dry run also lists the extensions Chrome has installed on this machine
 and marks each `ALLOWED` or `WILL BE BLOCKED`, so you can see what breaks
 before installing.
 
+## Unpacked extensions load from root-owned copies (Linux)
+
+An unpacked extension's ID is a hash of its folder path, not of its code. If
+an allowlisted folder is one you can write (`~/dev/...`), anything running as
+you can rewrite that extension, add the `cookies` permission, and read every
+cookie through Chrome, with no key needed. So on Linux the script copies each
+`UNPACKED_LINUX` folder to `/usr/local/share/mp35n/extensions/<name>`
+(`root:root`, not writable by you, `.git` left out, symlinks resolved) and
+allowlists the ID of **that** path. Load the extensions from there.
+
+- Edit the source in your own folder as before, then re-run the script
+  (`--dev` if Chrome has to reload it) to refresh the copy.
+- A folder listed in `extensions.env` that does not exist is an error: an
+  allowlisted path that does not exist is one anything running as you can
+  create.
+- `35 status` marks an allowed unpacked extension loaded from a folder you
+  can write, and `35 run` refuses to start Chrome while one exists.
+- A `key` in manifest.json makes the ID independent of the path, so any
+  folder carrying the same (public) key gets the allowlisted ID. `35 run`
+  still refuses one loaded from a writable folder, but on Linux leave `key`
+  out.
+- macOS still allowlists the folders in place.
+
 ## Loading unpacked extensions (`--dev`)
 
 While everything is blocked by default (the `*` rule), Chrome disables
@@ -41,8 +64,9 @@ the administrator"*, even for allowlisted IDs. Chrome only checks whether
 everything is blocked by default; it never consults the allowlist for this.
 The same goes for the **Reload** button on an unpacked extension.
 
-`--dev` installs the policy without the `*` rule (listed IDs allowed,
-nothing blocked by default), waits while you load or reload your folders in
+`--dev` refreshes the root-owned copies, installs the policy without the
+`*` rule (listed IDs allowed, nothing blocked by default), waits while you
+load or reload the folders under `/usr/local/share/mp35n/extensions` in
 `chrome://extensions`, then installs the locked policy again, even if you
 press Ctrl-C. The allowlist only *permits* extensions; it never installs
 them. Chrome cannot auto-install unpacked folders, and Web Store ones only
@@ -52,7 +76,7 @@ with `WEBSTORE_MODE=force_installed`.
 
 ```sh
 WEBSTORE_1PASSWORD=aeblfdkhhhdcdjpifhhbdiojplfjncoa
-UNPACKED_LINUX=~/cobalt/stellite:~/cobalt/stellite/template-theme
+UNPACKED_LINUX=~/dev/cobalt/stellite:~/dev/cobalt/stellite/template-theme:~/dev/uBOLite
 UNPACKED_MACOS=~/dev/uBlock:~/dev/cobalt/stellite:~/dev/cobalt/stellite/template-theme
 ```
 
@@ -72,6 +96,7 @@ The file is parsed, not executed by a shell; only `~` and `$HOME` expand.
 | OS | what | where |
 |---|---|---|
 | Linux | managed policy JSON | `/etc/opt/chrome/policies/managed/mp35n-extensions.json` (`root:root 0644`) |
+| Linux | unpacked extension copies | `/usr/local/share/mp35n/extensions/<name>/` (`root:root`) |
 | macOS | profile you approve | `com.google.Chrome.mobileconfig` (next to this README) |
 | macOS | profile store | `/var/db/ConfigurationProfiles/Store` (SIP-protected) |
 | macOS | what Chrome reads | `/Library/Managed Preferences/com.google.Chrome.plist`, written by macOS |

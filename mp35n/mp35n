@@ -113,11 +113,14 @@ CHROME_PROFILE_ROOTS = (
 )
 
 VAULT_AAD = b"mp35n-vault-v1"
-SCRYPT_N = 2 ** 15
+# 128 MiB per guess. A vault sealed with weaker parameters is resealed with
+# these (same secret, so cookies are unaffected) on the next unlock.
+SCRYPT_N = 2 ** 17
 SCRYPT_R = 8
 SCRYPT_P = 1
 SCRYPT_MAXMEM = 256 * 1024 * 1024
 SECRET_LEN = 32
+MIN_PASSWORD_LEN = 12
 
 STDIN_PASSWORD = False
 
@@ -191,6 +194,76 @@ def trusted_path(path):
         if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
             return f"{q} is group/world-writable"
     return None
+
+
+def trusted_dir_entry(path):
+    """None if only root can create, replace or delete path: its parent
+    directory chain passes trusted_path. For mappings of deleted files
+    (a package update replaced a library a process still has mapped)."""
+    return trusted_path(os.path.dirname(path) or "/")
+
+
+def maps_problems(pid, allow_anon_exec=False):
+    """None if every executable mapping of pid is a file only root could
+    have put there; else a reason. An environment check alone proves
+    nothing: an injected library can overwrite its own LD_PRELOAD= bytes,
+    since /proc/<pid>/environ is read from the process's memory. Its code
+    still has to be mapped executable, and that shows up here.
+    allow_anon_exec: Chrome's JIT maps anonymous executable memory; no
+    helper (portal, bus, crash handler) does, so for them it means code
+    that was copied in and its file unmapped."""
+    seen = set()
+    try:
+        with open(f"/proc/{int(pid)}/maps") as f:
+            lines = f.readlines()
+    except OSError as e:
+        return f"cannot read maps of pid {pid}: {e}"
+    for line in lines:
+        parts = line.rstrip("\n").split(None, 5)
+        if len(parts) < 5 or "x" not in parts[1]:
+            continue
+        path = parts[5] if len(parts) > 5 else ""
+        inode = int(parts[4])
+        if path in ("[vdso]", "[vsyscall]"):
+            continue
+        # shared anonymous memory shows up as "/dev/zero (deleted)", SysV
+        # shm as "/SYSV<key> (deleted)": both are anonymous, not files
+        anon = (not path or inode == 0 or path.startswith("[")
+                or path.startswith("/dev/zero") or path.startswith("/SYSV"))
+        if anon:
+            if allow_anon_exec:
+                continue
+            return f"pid {pid} has anonymous executable memory ({parts[0]} {path})"
+        if not path.startswith("/") or path.startswith("/memfd:"):
+            return f"pid {pid} executes {path!r}"
+        if path in seen:
+            continue
+        seen.add(path)
+        if path.endswith(" (deleted)"):
+            if path.startswith("/dev/"):
+                return f"pid {pid} executes {path!r}"
+            why = trusted_dir_entry(path[:-len(" (deleted)")])
+            if why:
+                return f"pid {pid} executes deleted {path!r}: {why}"
+            continue
+        why = trusted_path(path)
+        if why:
+            return f"pid {pid} executes {path}: {why}"
+        try:
+            if os.stat(path).st_ino != inode:
+                return f"pid {pid}: mapped {path} is not the file on disk"
+        except OSError as e:
+            return f"pid {pid}: {path}: {e}"
+    return None
+
+
+def ptrace_scope():
+    """kernel.yama.ptrace_scope, or None without Yama."""
+    try:
+        with open("/proc/sys/kernel/yama/ptrace_scope") as f:
+            return int(f.read().strip())
+    except (OSError, ValueError):
+        return None
 
 
 def chrome_argv_problems(argv, exe):
@@ -291,6 +364,9 @@ def verify_chrome_process(pid):
         why = chrome_argv_problems(argv, exe)
         if why:
             return why
+        why = maps_problems(pid, allow_anon_exec=True)
+        if why:
+            return why
         with open(f"{base}/environ", "rb") as f:
             env = {}
             for item in f.read().split(b"\0"):
@@ -370,6 +446,8 @@ CHROME_SCOPE_PREFIX = "mp35n-chrome-"
 CHROME_OWN_SCOPE = "app-com.google.Chrome-{pid}.scope"
 # Chrome's crash reporter double-forks, so it is not Chrome's descendant.
 CHROME_HELPERS = ("/opt/google/chrome/chrome_crashpad_handler",)
+# Chrome starts two of them (the handler and one watching the handler).
+MAX_CHROME_HELPERS = 2
 BUS_UNITS = {"dbus-broker.service": ("/usr/bin/dbus-broker-launch",
                                       "/usr/bin/dbus-broker"),
              "dbus.service": ("/usr/bin/dbus-daemon",)}
@@ -391,6 +469,27 @@ def user_cg_root():
 def user_manager_cg():
     uid = os.getuid()
     return f"{user_cg_root()}/user@{uid}.service"
+
+
+def frozen_state_path():
+    """What a delivery froze, so a restart after a crash thaws exactly that
+    (and not cgroups someone else froze)."""
+    run = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    return os.path.join(run, "mp35n-frozen.json")
+
+
+def save_frozen_state(cgs, units):
+    path = frozen_state_path()
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump({"cgroups": cgs, "units": units}, f)
+
+
+def clear_frozen_state():
+    try:
+        os.unlink(frozen_state_path())
+    except FileNotFoundError:
+        pass
 
 
 def proc_cgroup(pid):
@@ -522,7 +621,7 @@ def verify_helper_process(pid, binaries):
         return f"cannot inspect pid {pid}: {e}"
     if bad:
         return f"pid {pid} ({exe}) has {', '.join(bad)} in its environment"
-    return None
+    return maps_problems(pid)
 
 
 class DeliveryFreeze:
@@ -565,8 +664,15 @@ class DeliveryFreeze:
                if cg.rsplit("/", 1)[-1] in BUS_UNITS and cg_procs(cg)]
         if len(bus) != 1:
             return f"cannot identify the session bus cgroup: {bus!r}"
+        # Every process in these cgroups keeps running during the delivery,
+        # and any process of yours can move itself into them (the tree under
+        # user@.service is delegated to you). So audit() pins each one: the
+        # portal cgroup may hold only the portal that owns the portal name,
+        # the bus cgroup one launcher + one broker, Chrome's scopes only
+        # Chrome's descendants and its crash handlers.
+        self.bus_binaries = bus[0][1]
         self.exempt = {launch: "chrome", own: "chrome",
-                       portal_cg: PORTAL_BINARIES, bus[0][0]: bus[0][1]}
+                       portal_cg: "portal", bus[0][0]: "bus"}
         return None
 
     # -- freeze / thaw ------------------------------------------------------
@@ -580,8 +686,10 @@ class DeliveryFreeze:
                 continue
             if cg_freeze_flag(c):
                 continue  # already frozen by someone else; leave it
-            cg_write_freeze(c, True)
+            # record first: a crash between the two must still thaw it
             self.frozen_cgs.append(c)
+            save_frozen_state(self.frozen_cgs, self.frozen_units)
+            cg_write_freeze(c, True)
 
     def freeze(self):
         """None once everything else is frozen and audited; else a reason
@@ -598,12 +706,13 @@ class DeliveryFreeze:
                 if cg_freeze_flag(sc):
                     continue
                 unit = sc.rsplit("/", 1)[-1]
+                self.frozen_units.append(sc)
+                save_frozen_state(self.frozen_cgs, self.frozen_units)
                 try:
                     systemctl_freezer("freeze", unit)
                 except Exception as e:
                     return (f"cannot freeze {unit}: {e} (is "
                             "/etc/polkit-1/rules.d/50-mp35n.rules installed?)")
-                self.frozen_units.append(sc)
         except OSError as e:
             return f"freeze failed: {e}"
         deadline = time.monotonic() + FREEZE_TIMEOUT
@@ -636,6 +745,8 @@ class DeliveryFreeze:
                 errors.append(f"{sc}: {e}")
         for e in errors:
             print(f"{APP}: THAW FAILED {e}", flush=True)
+        if not errors:
+            clear_frozen_state()
         return errors
 
     def elapsed_ms(self):
@@ -648,6 +759,8 @@ class DeliveryFreeze:
         Chrome or its children in Chrome's scope, the verified portal, or
         the verified session bus. Everything else must be frozen."""
         me = os.getpid()
+        helpers = []        # crash handlers in Chrome's scopes
+        bus = {}            # exe -> [pid] in the bus cgroup
         for name in os.listdir("/proc"):
             if not name.isdigit():
                 continue
@@ -658,15 +771,27 @@ class DeliveryFreeze:
                 cg = proc_cgroup(pid)
                 kind = self.exempt.get(cg)
                 if kind == "chrome":
-                    if (not is_descendant(pid, self.chrome_pid)
-                            and verify_helper_process(pid, CHROME_HELPERS)):
-                        return (f"{describe_pid(pid)} sits in Chrome's scope "
-                                "but is not Chrome's child")
-                    continue
-                if kind is not None:
-                    why = verify_helper_process(pid, kind)
+                    if is_descendant(pid, self.chrome_pid):
+                        continue
+                    why = verify_helper_process(pid, CHROME_HELPERS)
                     if why:
-                        return f"unexpected process in {cg}: {why}"
+                        return (f"{describe_pid(pid)} sits in Chrome's scope "
+                                f"but is not Chrome's child ({why})")
+                    helpers.append(pid)
+                    continue
+                if kind == "portal":
+                    if pid != self.portal_pid:
+                        return (f"{describe_pid(pid)} shares the portal's cgroup "
+                                f"{cg}; only the portal itself may run there")
+                    why = verify_helper_process(pid, PORTAL_BINARIES)
+                    if why:
+                        return f"portal: {why}"
+                    continue
+                if kind == "bus":
+                    why = verify_helper_process(pid, self.bus_binaries)
+                    if why:
+                        return f"session bus: {why}"
+                    bus.setdefault(os.readlink(f"/proc/{pid}/exe"), []).append(pid)
                     continue
                 if not cg_frozen(cg):
                     return f"{describe_pid(pid)} in {cg} is not frozen"
@@ -675,7 +800,142 @@ class DeliveryFreeze:
             except OSError as e:
                 if os.path.exists(f"/proc/{pid}"):
                     return f"cannot audit pid {pid}: {e}"
+        if len(helpers) > MAX_CHROME_HELPERS:
+            return ("too many crash handlers in Chrome's scope: "
+                    + ", ".join(describe_pid(p) for p in helpers))
+        for exe, pids in bus.items():
+            if len(pids) > 1:
+                return (f"more than one {exe} in the session bus cgroup: "
+                        + ", ".join(map(str, pids)))
+        # dbus-broker-launch starts dbus-broker; a broker must be its child
+        if len(self.bus_binaries) == 2:
+            launcher = bus.get(self.bus_binaries[0], [None])[0]
+            for p in bus.get(self.bus_binaries[1], []):
+                try:
+                    if proc_ppid(p) != launcher:
+                        return f"session bus pid {p} was not started by the launcher"
+                except OSError:
+                    pass
         return None
+
+
+# --------------------------------------------------------------------------
+# portal routing
+#
+# Chrome asks org.freedesktop.portal.Desktop, and the portal hands the request
+# to whichever backend its config names. A process of yours that owns the
+# portal name, or a portals.conf naming another backend (oo7-portal's bus
+# name is free for anyone to take), answers Chrome with a key of its own
+# choosing and mp35n never hears about it. So before every unlock and launch
+# the daemon checks who the portal is and where it routes Secret.
+# --------------------------------------------------------------------------
+
+PORTAL_NAME = "org.freedesktop.portal.Desktop"
+PORTAL_DESCRIPTOR = "/usr/share/xdg-desktop-portal/portals/mp35n.portal"
+PORTAL_SECRET_KEY = "org.freedesktop.impl.portal.Secret"
+
+
+def read_environ(pid):
+    with open(f"/proc/{int(pid)}/environ", "rb") as f:
+        env = {}
+        for item in f.read().split(b"\0"):
+            k, sep, v = item.partition(b"=")
+            if sep:
+                env[k.decode("utf-8", "surrogateescape")] = \
+                    v.decode("utf-8", "surrogateescape")
+        return env
+
+
+def portals_conf_secret(path):
+    """First backend portals.conf names for Secret (falling back to
+    default=), or None."""
+    import configparser
+    cp = configparser.RawConfigParser(strict=False)
+    cp.optionxform = str
+    try:
+        cp.read(path, encoding="utf-8")
+    except (configparser.Error, OSError, UnicodeDecodeError):
+        return None
+    if not cp.has_section("preferred"):
+        return None
+    val = cp.get("preferred", PORTAL_SECRET_KEY, fallback=None)
+    if val is None:
+        val = cp.get("preferred", "default", fallback="")
+    first = [v.strip() for v in val.split(";") if v.strip()]
+    return first[0] if first else None
+
+
+def portal_config_problems(env):
+    """None if the portal running with env routes Secret to mp35n."""
+    home = real_home()
+    cfg_home = os.path.join(home, ".config")
+    xch = env.get("XDG_CONFIG_HOME")
+    if xch and os.path.normpath(xch) != cfg_home:
+        return f"the portal runs with XDG_CONFIG_HOME={xch!r}"
+    if "XDG_DESKTOP_PORTAL_DIR" in env:
+        return (f"the portal runs with XDG_DESKTOP_PORTAL_DIR="
+                f"{env['XDG_DESKTOP_PORTAL_DIR']!r} (its own backend list)")
+    roots = ([cfg_home]
+             + [d for d in (env.get("XDG_CONFIG_DIRS") or "/etc/xdg").split(":") if d]
+             + ["/etc", env.get("XDG_DATA_HOME") or os.path.join(home, ".local", "share")]
+             + [d for d in (env.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share")
+                .split(":") if d]
+             + ["/usr/share"])
+    dirs = []
+    for r in roots:
+        d = os.path.join(r, "xdg-desktop-portal")
+        if d not in dirs:
+            dirs.append(d)
+    desktops = [d.lower() for d in env.get("XDG_CURRENT_DESKTOP", "").split(":") if d]
+    names = [f"{d}-portals.conf" for d in desktops] + ["portals.conf"]
+    first = None
+    for d in dirs:
+        for n in names:
+            f = os.path.join(d, n)
+            if not os.path.isfile(f):
+                continue
+            backend = portals_conf_secret(f)
+            if first is None:
+                first = (f, backend)
+            # A file you can write is never allowed to disagree, wherever
+            # it sits in the lookup order.
+            if trusted_path(f) is not None and backend != "mp35n":
+                return (f"{f} routes Secret to {backend or 'its default'}; it must "
+                        f"say {PORTAL_SECRET_KEY}=mp35n;")
+    if first is None:
+        return f"no portals.conf; ~/.config/xdg-desktop-portal/portals.conf must say {PORTAL_SECRET_KEY}=mp35n;"
+    if first[1] != "mp35n":
+        return f"{first[0]} routes Secret to {first[1] or 'its default'}, not mp35n"
+    why = trusted_path(PORTAL_DESCRIPTOR)
+    if why:
+        return f"portal descriptor: {why}"
+    import configparser
+    cp = configparser.RawConfigParser(strict=False)
+    cp.optionxform = str
+    try:
+        cp.read(PORTAL_DESCRIPTOR, encoding="utf-8")
+        name = cp.get("portal", "DBusName")
+        ifaces = cp.get("portal", "Interfaces")
+    except (configparser.Error, OSError) as e:
+        return f"portal descriptor {PORTAL_DESCRIPTOR}: {e}"
+    if name != SERVICE_NAME or IF_PORTAL_SECRET not in [i.strip() for i in ifaces.split(";")]:
+        return f"{PORTAL_DESCRIPTOR} does not point Secret at {SERVICE_NAME}"
+    return None
+
+
+def portal_process_problems(pid):
+    """None if pid is the real, uninjected xdg-desktop-portal in its unit."""
+    why = verify_helper_process(pid, PORTAL_BINARIES)
+    if why:
+        return f"portal: {why}"
+    try:
+        cg = proc_cgroup(pid)
+        env = read_environ(pid)
+    except OSError as e:
+        return f"cannot inspect portal pid {pid}: {e}"
+    if not cg.startswith(user_manager_cg() + "/") or not cg.endswith("/" + PORTAL_UNIT):
+        return f"portal pid {pid} runs in {cg}, not {PORTAL_UNIT}"
+    return portal_config_problems(env)
 
 
 def cg_procs_any(cg):
@@ -689,21 +949,41 @@ def cg_procs_any(cg):
 
 
 def thaw_leftovers():
-    """After a crash mid-delivery: thaw what a delivery may have frozen."""
-    for cg in cg_walk(user_manager_cg()):
-        if cg != user_manager_cg() and cg_freeze_flag(cg):
+    """After a crash mid-delivery: thaw exactly what that delivery froze
+    (recorded in frozen_state_path() before each freeze)."""
+    try:
+        with open(frozen_state_path()) as f:
+            st = json.load(f)
+    except FileNotFoundError:
+        return
+    except (OSError, ValueError) as e:
+        print(f"{APP}: unreadable freeze record: {e}", flush=True)
+        clear_frozen_state()
+        return
+    mgr = user_manager_cg()
+    ok = True
+    for cg in reversed([c for c in st.get("cgroups", []) if isinstance(c, str)]):
+        # only cgroups inside your user manager, never outside it
+        if not cg.startswith(mgr + "/") or ".." in cg.split("/"):
+            continue
+        if cg_freeze_flag(cg):
             try:
                 cg_write_freeze(cg, False)
                 print(f"{APP}: thawed leftover {cg}", flush=True)
-            except OSError:
-                pass
-    for sc in session_scopes():
-        if cg_freeze_flag(sc):
+            except OSError as e:
+                ok = ok and not os.path.isdir(f"{CG_ROOT}{cg}")
+                print(f"{APP}: cannot thaw {cg}: {e}", flush=True)
+    scopes = set(session_scopes())
+    for sc in st.get("units", []):
+        if sc in scopes and cg_freeze_flag(sc):
             try:
                 systemctl_freezer("thaw", sc.rsplit("/", 1)[-1])
                 print(f"{APP}: thawed leftover {sc}", flush=True)
             except Exception as e:
+                ok = False
                 print(f"{APP}: cannot thaw {sc}: {e}", flush=True)
+    if ok:
+        clear_frozen_state()
 
 
 def chrome_args(args):
@@ -787,7 +1067,58 @@ def launch_guard(chrome):
                 "write cookies without the portal key. Find out why (35 status, "
                 "journalctl --user -b | grep mp35n), then run "
                 "'35 wipe-unprotected' and start Chrome again.")
+    bad = writable_allowed_extensions()
+    if bad:
+        return ("these allowed unpacked extensions load from folders you can "
+                "write, so anything running as you can change their code and "
+                "read every cookie: " + "; ".join(f"{n} ({p}: {w})" for n, p, w in bad)
+                + ". Run chrome-policy/apply-policy.sh --dev and load them "
+                "from /usr/local/share/mp35n/extensions instead.")
     return None
+
+
+def tree_problems(path):
+    """None if path and everything under it is root-owned, not writable by
+    group/others, with no symlinks; else a reason."""
+    why = trusted_path(path)
+    if why:
+        return why
+    for top, dirs, files in os.walk(path, followlinks=False):
+        for n in dirs + files:
+            p = os.path.join(top, n)
+            try:
+                st = os.lstat(p)
+            except OSError as e:
+                return f"{p}: {e}"
+            if stat.S_ISLNK(st.st_mode):
+                return f"{p} is a symlink"
+            if st.st_uid != 0:
+                return f"{p} is not root-owned"
+            if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+                return f"{p} is group/world-writable"
+    return None
+
+
+def writable_allowed_extensions():
+    """[(name, path, reason)] for unpacked extensions the managed policy
+    lets run whose source folder is not root-owned through and through.
+    Unpacked IDs come from the folder path, not its contents, so whoever can
+    write the folder controls what that allowlisted ID runs."""
+    _, pol = chrome_policies()
+    out = []
+    for _prof, settings in profile_extension_settings():
+        for ext_id, s in sorted(settings.items()):
+            if not isinstance(s, dict) or s.get("location") != 4:
+                continue
+            if extension_policy(ext_id, pol) == "blocked":
+                continue
+            path = s.get("path") or ""
+            name = ((s.get("manifest") or {}).get("name")
+                    or (_manifest_name(Path(path)) if path else None) or ext_id)
+            why = tree_problems(os.path.realpath(path)) if path else "no path"
+            if why:
+                out.append((name, path, why))
+    return out
 
 
 def cmd_wipe_v10(args):
@@ -946,13 +1277,11 @@ def _manifest_name(ext_dir):
     return name or None
 
 
-def extension_report():
-    """[(profile, [(id, name, enabled, source)])] for user-visible
-    extensions in every Chrome profile."""
+def profile_extension_settings():
+    """Yield (profile_dir, {ext_id: settings}) for every Chrome profile."""
     root = CHROME_PROFILE_ROOTS[0]
-    out = []
     if not root.is_dir():
-        return out
+        return
     for prefs in sorted(root.glob("*/Preferences")):
         prof = prefs.parent
         settings = {}
@@ -962,6 +1291,14 @@ def extension_report():
                 settings.update(d.get("extensions", {}).get("settings", {}) or {})
             except (OSError, ValueError, AttributeError):
                 pass
+        yield prof, settings
+
+
+def extension_report():
+    """[(profile, [(id, name, enabled, source)])] for user-visible
+    extensions in every Chrome profile."""
+    out = []
+    for prof, settings in profile_extension_settings():
         exts = []
         for ext_id, s in sorted(settings.items()):
             loc = s.get("location")
@@ -1023,6 +1360,10 @@ def print_chrome_policy_status():
             else:
                 mark, tag = paint("\u25cb", "dim"), "off"
             where = source[len("unpacked "):] if source.startswith("unpacked ") else ""
+            if where and tag != "blocked":
+                real = os.path.realpath(os.path.expanduser(where))
+                if tree_problems(real):
+                    mark, tag = paint("⚠", "red"), "folder writable by you"
             extra = "  ".join(x for x in (tag, where) if x)
             print(f"    {mark} {name:<{width}}" + (f"  {paint(extra, 'dim')}" if extra else ""))
 
@@ -1096,6 +1437,26 @@ def unseal(doc: dict, password: str) -> bytes:
     return secret
 
 
+def upgrade_vault(doc, password, secret):
+    """After a successful unlock: reseal a vault that uses weaker scrypt
+    parameters than SCRYPT_*, and fix a vault readable by others. Never
+    fails the unlock."""
+    try:
+        kdf = doc.get("kdf", {})
+        weak = (kdf.get("n", 0) < SCRYPT_N or kdf.get("r", 0) < SCRYPT_R
+                or kdf.get("p", 0) < SCRYPT_P)
+        if weak:
+            write_private(VAULT_PATH, json.dumps(seal(password, secret), indent=2)
+                          .encode("utf-8") + b"\n")
+            print(f"{APP}: vault resealed with scrypt N=2^{SCRYPT_N.bit_length() - 1}",
+                  flush=True)
+        elif os.stat(VAULT_PATH).st_mode & 0o077:
+            os.chmod(VAULT_PATH, 0o600)
+            print(f"{APP}: vault permissions fixed to 0600", flush=True)
+    except Exception as e:
+        print(f"{APP}: vault upgrade failed: {e}", flush=True)
+
+
 # --------------------------------------------------------------------------
 # chrome caller verification
 # --------------------------------------------------------------------------
@@ -1129,6 +1490,34 @@ class Verifier:
             return None
         self._pid_cache[sender] = pid
         return pid
+
+    def _bus_call(self, method, sig, args, timeout=-1.0):
+        return self._connection().call_blocking(
+            "org.freedesktop.DBus", "/org/freedesktop/DBus",
+            "org.freedesktop.DBus", method, sig, args, timeout=timeout)
+
+    def portal_owner_pid(self):
+        """PID of the process owning the portal name (starting the portal
+        if nobody does yet), or None."""
+        try:
+            owner = str(self._bus_call("GetNameOwner", "s", (PORTAL_NAME,)))
+        except Exception:
+            try:
+                self._bus_call("StartServiceByName", "su", (PORTAL_NAME, 0),
+                               timeout=10.0)
+                owner = str(self._bus_call("GetNameOwner", "s", (PORTAL_NAME,)))
+            except Exception as e:
+                self._debug(f"portal not running: {e!r}")
+                return None
+        return self._pid_for_sender(owner)
+
+    def portal_problems(self):
+        """None if Chrome's key request will reach mp35n through the real
+        portal; else why not."""
+        pid = self.portal_owner_pid()
+        if pid is None:
+            return f"{PORTAL_NAME} is not running"
+        return portal_process_problems(pid)
 
     def _debug(self, msg):
         if os.environ.get("MP35N_DEBUG"):
@@ -1168,10 +1557,26 @@ class State:
         # binds that unlock to the one Chrome process `35 run` started.
         self.grant = None
         self.delivering = False     # a DeliveryFreeze is active
+        self.verifier = None
 
     @property
     def locked(self):
         return self.secret is None
+
+    def environment_problems(self):
+        """None if a key handed out now can only reach the authorized
+        Chrome; else why not. Checked on unlock and on authorize."""
+        scope = ptrace_scope()
+        if scope is None or scope < 1:
+            return ("kernel.yama.ptrace_scope is "
+                    f"{'missing' if scope is None else scope}: any process of yours "
+                    "can attach to Chrome and read the key. Set it to 2 "
+                    "(sysctl kernel.yama.ptrace_scope=2).")
+        if self.verifier is not None:
+            why = self.verifier.portal_problems()
+            if why:
+                return f"portal check failed, not unlocking: {why}"
+        return None
 
     def wipe(self):
         if self.secret is not None:
@@ -1222,6 +1627,8 @@ class State:
                 "chrome_path": find_chrome(),
                 "authorized_pid": (self.grant or {}).get("pid"),
                 "vault": "ok" if VAULT_PATH.exists() else "missing",
+                "portal_problem": (self.verifier.portal_problems()
+                                   if self.verifier else None),
             }
         if cmd == "unlock":
             if not self.name_owned:
@@ -1230,9 +1637,12 @@ class State:
                 return {"ok": False, "error": "no vault yet; run '35 init'"}
             if time.time() < self.fail_until:
                 return {"ok": False, "error": "too many attempts; wait a moment"}
+            why = self.environment_problems()
+            if why:
+                return {"ok": False, "error": why}
             try:
-                secret = unseal(json.loads(VAULT_PATH.read_text()),
-                                req.get("password", ""))
+                doc = json.loads(VAULT_PATH.read_text())
+                secret = unseal(doc, req.get("password", ""))
             except Exception:
                 self.fail_count += 1
                 # No delay for the first two typos; then back off.
@@ -1241,6 +1651,7 @@ class State:
                 self.fail_until = time.time() + delay
                 return {"ok": False, "error": "wrong master password"}
             self.fail_count, self.fail_until = 0, 0.0
+            upgrade_vault(doc, req.get("password", ""), secret)
             self.wipe()
             self.secret = bytearray(secret)
             import secrets
@@ -1253,6 +1664,10 @@ class State:
                 return {"ok": False, "error": "bad or expired launch token"}
             if g.get("pid"):
                 return {"ok": False, "error": "a launch is already authorized"}
+            why = self.environment_problems()
+            if why:
+                self.wipe()
+                return {"ok": False, "error": why}
             try:
                 pid = int(req.get("pid"))
             except (TypeError, ValueError):
@@ -1332,22 +1747,10 @@ def build_dbus_objects(bus, state, verifier):
         pid = verifier._pid_for_sender(sender)
         if pid is None:
             deny_portal("cannot resolve portal pid")
-        try:
-            with open(f"/proc/{pid}/cgroup") as f:
-                cgroups = [line.rstrip("\n").split(":", 2)[-1] for line in f]
-        except OSError as e:
-            deny_portal(f"cannot read portal cgroup: {e}")
-        if not any(cg.endswith("/" + PORTAL_UNIT) for cg in cgroups):
-            deny_portal(f"portal not in {PORTAL_UNIT}: {cgroups!r}")
-        try:
-            exe = os.readlink(f"/proc/{pid}/exe")
-        except OSError as e:
-            deny_portal(f"cannot read portal exe: {e}")
-        if exe not in PORTAL_BINARIES:
-            deny_portal(f"unexpected portal binary {exe!r}")
-        why = trusted_path(exe)
+        # binary, unit, environment, executable mappings, routing config
+        why = portal_process_problems(pid)
         if why:
-            deny_portal(f"untrusted portal binary: {why}")
+            deny_portal(why)
 
     class SecretService(dbus.service.Object):
         @dbus.service.method(IF_SERVICE, in_signature="s", out_signature="o",
@@ -1593,6 +1996,17 @@ def build_dbus_objects(bus, state, verifier):
             import termios
             from gi.repository import GLib
             drain_deadline = time.monotonic() + DRAIN_TIMEOUT
+            intruder = {"who": None}
+
+            def foreign_readers():
+                # Anyone besides Chrome who opened the pipe after the check
+                # (through /proc/<chrome>/fd) may have read the key.
+                try:
+                    readers, _ = pipe_readers(raw)
+                except (OSError, ValueError):
+                    return None
+                extra = readers - {pid}
+                return ", ".join(describe_pid(p) for p in sorted(extra)) or None
 
             def poll_drain():
                 buf = bytearray(4)
@@ -1601,6 +2015,7 @@ def build_dbus_objects(bus, state, verifier):
                     left = struct.unpack("i", bytes(buf))[0]
                 except OSError:
                     left = 0
+                intruder["who"] = intruder["who"] or foreign_readers()
                 timed_out = time.monotonic() > drain_deadline
                 if left and not timed_out:
                     return True  # poll again
@@ -1608,7 +2023,11 @@ def build_dbus_objects(bus, state, verifier):
                 total = freezer.elapsed_ms()
                 finish()
                 warning = None
-                if left:
+                if intruder["who"]:
+                    warning = (f"Chrome's key pipe was also open in "
+                               f"[{intruder['who']}] during the delivery; treat "
+                               "the key as stolen")
+                elif left:
                     warning = (f"Chrome did not read the key within "
                                f"{DRAIN_TIMEOUT:.0f}s; it was still in the pipe "
                                "when everything was thawed")
@@ -1618,7 +2037,8 @@ def build_dbus_objects(bus, state, verifier):
                                      "frozen_ms": total, "warning": warning}
                 if warning:
                     print(f"{APP}: WARNING {warning}", flush=True)
-                    notify(f"mp35n: {warning}. Consider '35 init --force'.")
+                    notify(f"mp35n: {warning}. Consider '35 init --force'.",
+                           critical=True)
                 print(f"{APP}: portal secret delivered to verified Chrome pid "
                       f"{pid} (app_id={app!r}); everything else frozen for "
                       f"{total} ms (audit took {frozen_ms} ms); vault locked",
@@ -1689,6 +2109,7 @@ def cmd_daemon(args):
 
     state = State()
     verifier = Verifier()
+    state.verifier = verifier
 
     # Whoever owns the name answers Chrome's portal request and can hand it
     # a key of its choosing. If someone else holds it, stay up in the queue
@@ -1736,15 +2157,22 @@ def cmd_daemon(args):
             if uid != os.getuid():
                 conn.sendall(b'{"ok":false,"error":"peer uid mismatch"}\n')
                 return
-            conn.settimeout(5.0)
+            # One deadline for the whole request, not per recv: a client
+            # dripping a byte at a time would otherwise hold the main loop
+            # (and every key delivery) indefinitely.
+            deadline = time.monotonic() + 2.0
             data = b""
             while not data.endswith(b"\n"):
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise TimeoutError("request too slow")
+                conn.settimeout(left)
                 chunk = conn.recv(4096)
                 if not chunk:
                     break
                 data += chunk
-                if len(data) > 1 << 20:
-                    break
+                if len(data) > 64 * 1024:
+                    raise ValueError("request too large")
             try:
                 req = json.loads(data.decode("utf-8") or "{}")
             except Exception:
@@ -1753,6 +2181,7 @@ def cmd_daemon(args):
         except Exception as e:
             resp = {"ok": False, "error": str(e)}
         try:
+            conn.settimeout(1.0)
             conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
         except Exception:
             pass
@@ -1884,9 +2313,25 @@ def cmd_status(args):
 
     status_row("daemon", f"up {_fmt_uptime(r['uptime'])}")
     if VAULT_PATH.exists():
-        status_row("vault", paint("present", "green"), "~/.config/35vault.json")
+        mode = VAULT_PATH.stat().st_mode & 0o777
+        if mode & 0o077:
+            status_row("vault", paint(f"mode {mode:o}", "red"),
+                       "readable by others; the next unlock fixes it")
+        else:
+            status_row("vault", paint("present", "green"), "~/.config/35vault.json")
     else:
         status_row("vault", paint("missing", "red"), "run '35 init'")
+    scope = ptrace_scope()
+    if scope is not None and scope >= 2:
+        status_row("ptrace", paint(f"scope {scope}", "green"), "kernel.yama.ptrace_scope")
+    else:
+        status_row("ptrace", paint(f"scope {scope}", "red"),
+                   "set kernel.yama.ptrace_scope=2; at 0 unlock is refused")
+    if r.get("portal_problem"):
+        status_row("portal", paint("not trusted", "red"))
+        status_warn(r["portal_problem"])
+    elif "portal_problem" in r:
+        status_row("portal", paint("routes Secret to mp35n", "green"))
     if r.get("name_owned"):
         status_row("bus name", paint("owned", "green"), SERVICE_NAME)
     else:
@@ -2488,11 +2933,33 @@ def cmd_run(args):
               file=sys.stderr, flush=True)
 
     if not VAULT_PATH.exists():
-        os.execve(chrome, argv, env)  # nothing to protect
+        # Nothing to protect, unless cookies were sealed with a vault that
+        # has gone missing: then a keyless Chrome would drop all of them and
+        # write v10 instead. Moving the vault aside must not be a way to
+        # start Chrome without the key.
+        sealed = sum(c.get("v12", 0) for _, c in cookie_report())
+        if sealed:
+            die(f"{VAULT_PATH} is missing but {sealed} v12 cookie(s) exist. "
+                "Restore the vault, or run '35 init' to start over (those "
+                "cookies are lost). Not starting Chrome.")
+        os.execve(chrome, argv, env)
 
-    if chrome_running():
+    running = chrome_running()
+    if running:
         # The running browser already has its key; this process only hands
-        # the URL/window request to it and exits. No unlock needed.
+        # the URL/window request to it and exits. No unlock needed, but only
+        # if it is the very Chrome mp35n delivered to: SingletonLock is a
+        # file anything running as you can rewrite, and a Chrome started
+        # some other way has no key and writes v10.
+        st = daemon_call({"cmd": "status"}) or {}
+        delivered = (st.get("last_portal") or {}).get("pid")
+        if delivered != running:
+            die(f"Chrome pid {running} is running but mp35n did not deliver "
+                f"its key{'' if not delivered else f' (it delivered to pid {delivered})'}. "
+                "Quit Chrome and start it again with '35 run'.")
+        why = verify_chrome_process(running)
+        if why:
+            die(f"running Chrome pid {running} failed verification: {why}")
         os.execve(chrome, argv, env)
 
     why = launch_guard(chrome)
@@ -2600,10 +3067,20 @@ def cmd_run(args):
     elif proc.poll() is not None:
         daemon_call({"cmd": "lock"})  # exited without asking for the key
     else:
-        # Chrome is running but never asked for the key. Locking now would
-        # silently push it to v10 and destroy cookies, so stay unlocked.
-        alert("key NOT confirmed delivered - vault stays UNLOCKED. "
-              "run '35 lock' once chrome is up")
+        # Chrome is up but mp35n never delivered. Either it is stuck, or its
+        # key request was answered by something else (another portal
+        # backend, a fake portal) with a key that something else knows. Either
+        # way it must not keep running and write cookies.
+        proc.kill()
+        subprocess.run(["/usr/bin/systemctl", "--user", "kill", "--signal=SIGKILL",
+                        scope], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=5, check=False)
+        daemon_call({"cmd": "lock"})
+        alert("Chrome started but mp35n never delivered its key, so it was "
+              "stopped and the vault locked. If Chrome got a key anyway, "
+              "something else answered its portal request: check "
+              "'35 status' and ~/.config/xdg-desktop-portal/portals.conf.")
+        return 1
     return 0
 
 
@@ -2613,8 +3090,9 @@ def cmd_init(args):
     pw, why = prompt_new_password()
     if pw is None:
         die(why or "no password entered")
-    if len(pw) < 8:
-        print(f"{APP}: warning: password shorter than 8 characters", file=sys.stderr)
+    if len(pw) < MIN_PASSWORD_LEN:
+        # the vault file can be copied and guessed at offline
+        die(f"master password must be at least {MIN_PASSWORD_LEN} characters")
     VAULT_PATH.parent.mkdir(parents=True, exist_ok=True)
     write_private(VAULT_PATH, json.dumps(seal(pw, os.urandom(SECRET_LEN)), indent=2)
                   .encode("utf-8") + b"\n")
@@ -2648,8 +3126,32 @@ def cmd_help(prog):
     return 0
 
 
+# Variables that load code into this process (it reads the master password)
+# or open a GTK inspector on the prompt. `python3 -I` ignores PYTHON*, but
+# not these. Dropped by re-executing with a clean environment.
+CLIENT_ENV_BLOCK = INJECT_ENV_BLOCK + (
+    "GI_TYPELIB_PATH", "GTK_IM_MODULE", "GTK_IM_MODULE_FILE", "GTK_EXE_PREFIX",
+    "GTK_DATA_PREFIX", "GTK_DEBUG", "GDK_DEBUG", "GSETTINGS_BACKEND",
+    "GSETTINGS_SCHEMA_DIR", "QT_PLUGIN_PATH")
+
+
+def scrub_client_env(argv):
+    """Re-exec the root-owned script without code-loading variables. It
+    cannot undo code that already ran (LD_PRELOAD), only keep it out of the
+    process that reads the password. The real fix is not needing a
+    replayable password (see SECURITY.md)."""
+    bad = [k for k in os.environ if k.startswith(CLIENT_ENV_BLOCK)]
+    if not bad:
+        return
+    env = {k: v for k, v in os.environ.items() if not k.startswith(CLIENT_ENV_BLOCK)}
+    script = os.path.realpath(__file__)
+    os.execve("/usr/bin/python3", ["/usr/bin/python3", "-I", script] + argv, env)
+
+
 def main(argv):
     global STDIN_PASSWORD
+    if argv[:1] != ["daemon"]:
+        scrub_client_env(argv)
     if "--password-stdin" in argv:
         STDIN_PASSWORD = True
         argv = [a for a in argv if a != "--password-stdin"]

@@ -40,13 +40,16 @@ portal descriptor.
     35 init             create the vault
     35 run ARGS         unlock, start + authorize Chrome, deliver once, lock
                         (the only launch path that gets the key; also what
-                        the .desktop entry points at)
+                        the .desktop entry points at). If mp35n never
+                        delivers, Chrome is killed: something else answered.
+    35 wipe-unprotected delete v10/v11/plain cookies
     35 unlock           unlock without authorizing anything (testing only)
 
 Only a Chrome started by `35 run` receives the key. Any other launch
 (`google-chrome`, Chrome's own restart) is refused, falls back to `v10`,
 and drops `v12` cookies it cannot decrypt. If Chrome is already running,
-`35 run` just hands the URL to it without asking for the password.
+`35 run` just hands the URL to it without asking for the password, but only
+if it is the very Chrome mp35n delivered to.
 
 The vault is a matched pair with the cookie DB: restoring `Cookies` from git
 only works with the same key.
@@ -60,8 +63,10 @@ The daemon runs as a root-owned systemd system service under your uid and writes
 the portal hands it, but only if the read end of that pipe is held by
 exactly the Chrome process `35 run` launched and authorized with the
 one-time token from the unlock, and that process is the root-owned
-`/opt/google/chrome/chrome` with an allowed command line and a clean
-environment. See [SECURITY.md](SECURITY.md) for every check. The legacy
+`/opt/google/chrome/chrome` with an allowed command line, a clean
+environment and only root-owned code mapped. Before unlocking it also checks
+that the portal is the real one and routes Secret to mp35n. See
+[SECURITY.md](SECURITY.md) for every check. The legacy
 `org.freedesktop.secrets` name never returns the secret.
 
 `35` talks to the daemon over a private unix socket
@@ -79,15 +84,18 @@ are no zenity/rofi/askpass fallbacks. The dialog shows the fixed codeword
     /run/mp35n/control.sock       control socket (systemd-created)
     ~/.local/share/applications/google-chrome.desktop   -> 35 run
     /usr/share/xdg-desktop-portal/portals/mp35n.portal
-    /etc/polkit-1/rules.d/50-mp35n.rules   lets the daemon freeze/thaw your session scopes
+    /etc/polkit-1/rules.d/50-mp35n.rules   lets the daemon freeze/thaw your own session scopes
+    $XDG_RUNTIME_DIR/mp35n-frozen.json    what a running delivery froze (thawed after a crash)
+    /usr/local/share/mp35n/extensions/    root-owned unpacked extensions (chrome-policy/)
     ~/.config/xdg-desktop-portal/portals.conf
     mp35n.portal                  portal descriptor (this folder)
 
 ## limits
 
 mp35n protects the cookie key at rest, against other users, and against
-non-Chrome clients. It is not a boundary against code running as you, root,
-or a kernel that allows same-user ptrace. The vault is only as good as
+non-Chrome clients. It is not a boundary against root, against code
+running as you that captures the master password, or a kernel that allows
+same-user ptrace (the daemon refuses to unlock at `ptrace_scope` 0). The vault is only as good as
 scrypt + your master password. `v10` cookies remain readable with the public
 `"peanuts"` key, Chrome caches the key for its lifetime, and a launch while
 locked destroys `v12` cookies. Launching Chrome without `35 run` (no feature
