@@ -60,7 +60,8 @@ process running as you can't change it. everything in it comes from
   `BLOCK_EXTERNAL_EXTENSIONS` (`External Extensions/*.json` drop-ins),
   `BLOCK_PROXIES` (`ProxyMode=direct`), `BLOCK_USER_CAS`
   (`CAPlatformIntegrationEnabled=false`), `BLOCK_CUSTOM_DNS`
-  (`DnsOverHttpsMode=off`).
+  (`DnsOverHttpsMode=off`), `BLOCK_REMOTE_DEBUGGING`
+  (`RemoteDebuggingAllowed=false`: refuses `--remote-debugging-port/-pipe`).
 - `BROWSERS=` which browsers `apply` / `dev` / `remove` target by default.
 
 commands:
@@ -82,7 +83,15 @@ commands:
 | edge | `com.microsoft.Edge` | `/etc/opt/edge/policies/managed` |
 
 **Linux:** writes `cobalt-policy.json` (root 0644) into each browser's dir via
-sudo, and removes the old `mp35n-extensions.json`.
+sudo, and removes the old `mp35n-extensions.json`. unpacked extensions are
+copied to `/usr/local/share/mp35n/extensions/<name>` (root-owned, no `.git`,
+symlinks resolved) and the allowlist holds the IDs of those copies, so load
+them from there. an unpacked ID is a hash of the folder path, not the code: an
+allowlisted folder you can write would let anything running as you swap in an
+extension that reads every cookie. `apply` and `dev` refresh the copies; a
+missing folder or two folders with the same name is an error; `remove` deletes
+the copies once no browser has a policy left. leave `key` out of manifest.json
+on Linux, since it makes the ID independent of the path.
 
 **macOS:** writes one configuration profile, *cobalt browser policy*
 (system scope, one payload per domain), to

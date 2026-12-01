@@ -1056,6 +1056,11 @@ POLICY_PROFILE_PATH = os.path.expanduser("~/Library/Caches/cobalt/policy.mobilec
 MAC_MANAGED_PREFS = "/Library/Managed Preferences"
 # written by the old mp35n/chrome-policy/apply-policy.sh; cleaned up on apply/remove
 LEGACY_LINUX_FILES = ("/etc/opt/chrome/policies/managed/mp35n-extensions.json",)
+# Linux: unpacked extensions load from root-owned copies here. Their ID is a
+# hash of the folder path, not the code, so an allowlisted folder you can
+# write would let anything running as you swap in an extension that reads
+# every cookie. Path kept from mp35n so already-loaded copies keep their IDs.
+EXT_COPY_ROOT = "/usr/local/share/mp35n/extensions"
 
 # browser -> (macOS preference domain, Linux managed-policy dir).
 # None = not verified; cobalt refuses instead of guessing a path the browser
@@ -1075,6 +1080,7 @@ POLICY_SWITCHES = {
     "BLOCK_PROXIES":             ("ProxyMode", "direct"),
     "BLOCK_USER_CAS":            ("CAPlatformIntegrationEnabled", False),
     "BLOCK_CUSTOM_DNS":          ("DnsOverHttpsMode", "off"),
+    "BLOCK_REMOTE_DEBUGGING":    ("RemoteDebuggingAllowed", False),
 }
 WEBSTORE_UPDATE_URL = "https://clients2.google.com/service/update2/crx"
 # Preferences "location" values; 5 (component) and 10 (external component)
@@ -1161,13 +1167,14 @@ def strip_jsonc(text):
             out.append(c); i += 1
     return re.sub(r",(\s*[}\]])", r"\1", "".join(out))
 
-def unpacked_ext_id(path):
+def unpacked_ext_id(path, load_from=None):
     """(id, problem). The browser hashes realpath(dir), unless manifest.json
-    has a "key", which then decides the ID."""
+    has a "key", which then decides the ID. load_from: the folder the browser
+    actually loads it from (the root-owned copy on Linux)."""
     import base64
     real = os.path.realpath(path)
     manifest = os.path.join(real, "manifest.json")
-    by_path = chrome_ext_id(real.encode())
+    by_path = chrome_ext_id((load_from or real).encode())
     if not os.path.isdir(real):
         return by_path, "folder missing"
     if not os.path.isfile(manifest):
@@ -1186,9 +1193,11 @@ def unpacked_ext_id(path):
 
 class PolicyConfig:
     """Everything the config says, for one OS."""
-    def __init__(self, env, target_os):
+    def __init__(self, env, target_os, strict=True):
         self.labels = {}            # id -> human label
         self.problems = {}          # id -> problem
+        self.load_from = {}         # id -> root-owned copy (Linux)
+        self.copies = []            # (source, root-owned copy) (Linux)
         webstore = [(k[len("WEBSTORE_"):].lower(), v) for k, v in env.items()
                     if k.startswith("WEBSTORE_") and k != "WEBSTORE_MODE" and v]
         for name, eid in webstore:
@@ -1201,9 +1210,24 @@ class PolicyConfig:
             die(f"WEBSTORE_MODE={self.store_mode!r}: use allowed or force_installed")
         dirs = [p.strip() for p in env.get("UNPACKED_" + target_os.upper(), "").split(":") if p.strip()]
         for d in dirs:
-            eid, problem = unpacked_ext_id(os.path.expanduser(os.path.expandvars(d)))
+            src = os.path.expanduser(os.path.expandvars(d))
+            load_from = None
+            if target_os == "linux":
+                real = os.path.realpath(src)
+                load_from = os.path.join(EXT_COPY_ROOT, os.path.basename(real.rstrip("/")))
+                if any(dst == load_from for _, dst in self.copies):
+                    die(f"{d}: another folder is also named {os.path.basename(load_from)}; rename one")
+                if os.path.isdir(real):
+                    self.copies.append((real, load_from))
+                elif strict:
+                    # an allowlisted path that doesn't exist is one anything
+                    # running as you can create
+                    die(f"{d}: folder missing; remove it from UNPACKED_LINUX")
+            eid, problem = unpacked_ext_id(src, load_from)
             if eid is None:
                 die(f"{d}: {problem}")
+            if load_from:
+                self.load_from[eid] = load_from
             if problem:
                 self.problems[eid] = problem
             self.labels.setdefault(eid, d.rstrip("/"))
@@ -1281,6 +1305,35 @@ def linux_install(policy, browsers):
     finally:
         os.unlink(tmp)
 
+def linux_install_copies(copies):
+    """(Re)create the root-owned copies of unpacked extensions: owned by
+    root, not writable by you, no .git, symlinks resolved."""
+    import subprocess
+    if not copies:
+        return
+    def run(*cmd, **kw):
+        subprocess.run(list(cmd), check=True, **kw)
+    run("sudo", "install", "-d", "-m", "0755", "-o", "root", "-g", "root",
+        os.path.dirname(EXT_COPY_ROOT), EXT_COPY_ROOT)
+    for src, dest in copies:
+        new = dest + ".new"
+        run("sudo", "rm", "-rf", new)
+        run("sudo", "install", "-d", "-m", "0755", "-o", "root", "-g", "root", new)
+        tar = subprocess.Popen(["tar", "-C", src, "-h", "--exclude=.git", "-cf", "-", "."],
+                               stdout=subprocess.PIPE)
+        try:
+            run("sudo", "tar", "-C", new, "--no-same-owner", "--no-same-permissions", "-xf", "-",
+                stdin=tar.stdout)
+        finally:
+            tar.stdout.close()
+            if tar.wait():
+                die(f"couldn't read {src}")
+        run("sudo", "chown", "-R", "root:root", new)
+        run("sudo", "chmod", "-R", "u=rwX,go=rX", new)
+        run("sudo", "rm", "-rf", dest)
+        run("sudo", "mv", new, dest)
+        print(f"  {paint('copied', 'green')} {tilde(src)} {paint('→', 'dim')} {dest}")
+
 def linux_remove(browsers):
     import subprocess
     for d in linux_dirs(browsers):
@@ -1289,6 +1342,14 @@ def linux_remove(browsers):
             if os.path.exists(p):
                 subprocess.run(["sudo", "rm", "-f", p], check=True)
                 print(f"  {paint('removed', 'green')} {p}")
+    # the copies are shared; drop them once no browser has a policy left
+    left = [d for b, (_, d) in POLICY_TARGETS.items() if d
+            for f in [POLICY_FILE_NAME] + [os.path.basename(o) for o in LEGACY_LINUX_FILES
+                                           if os.path.dirname(o) == d]
+            if os.path.exists(os.path.join(d, f))]
+    if not left and os.path.exists(EXT_COPY_ROOT):
+        subprocess.run(["sudo", "rm", "-rf", EXT_COPY_ROOT], check=True)
+        print(f"  {paint('removed', 'green')} {EXT_COPY_ROOT}")
 
 def linux_installed(browser):
     """[(path, dict or error)]: every managed *.json the browser reads."""
@@ -1403,7 +1464,8 @@ def installed_extensions(browser):
     return found
 
 NET_LABELS = (("BLOCK_PROXIES", "proxies"), ("BLOCK_USER_CAS", "user CAs"),
-              ("BLOCK_CUSTOM_DNS", "custom DNS"), ("BLOCK_EXTERNAL_EXTENSIONS", "ext drop-ins"))
+              ("BLOCK_CUSTOM_DNS", "custom DNS"), ("BLOCK_REMOTE_DEBUGGING", "remote debugging"),
+              ("BLOCK_EXTERNAL_EXTENSIONS", "ext drop-ins"))
 MODE_WORDS = {"locked": ("locked", "green"), "open": ("open", "yellow"), "none": ("no policy", "red")}
 
 def blocking_line(pol):
@@ -1468,7 +1530,7 @@ def status_rows(mode, per_id, cfg, installed):
 def policy_status(args):
     target_os = host_os()
     env = policy_read_env(args.policy, required=False)
-    cfg = PolicyConfig(env, target_os) if env is not None else None
+    cfg = PolicyConfig(env, target_os, strict=False) if env is not None else None
     wanted = env.get("BROWSERS", "chrome").replace(",", " ").split() if env is not None else []
     want_pol = cfg.build(True) if cfg else None
 
@@ -1521,7 +1583,7 @@ def cmd_policy(args):
                   f"System Settings › General › Device Management")
         return
 
-    cfg = PolicyConfig(env, target_os)
+    cfg = PolicyConfig(env, target_os, strict=target_os == host_os())
     locked, opened = cfg.build(True), cfg.build(False)
 
     if args.action == "apply":
@@ -1529,7 +1591,8 @@ def cmd_policy(args):
         print(f"{paint(title, 'bold')}  {', '.join(browsers)}  {paint(target_os, 'dim')}")
         rows = []
         for eid in cfg.ids:
-            kind = "web store" if eid in cfg.store_ids else "unpacked"
+            kind = ("web store" if eid in cfg.store_ids else
+                    f"unpacked → {cfg.load_from[eid]}" if eid in cfg.load_from else "unpacked")
             if eid in cfg.problems:
                 rows.append(("!", "yellow", cfg.labels[eid], cfg.problems[eid], "yellow"))
             else:
@@ -1540,8 +1603,11 @@ def cmd_policy(args):
         if args.dry:
             return
         print()
-        (linux_install(locked, browsers) if target_os == "linux"
-         else mac_install(locked, browsers, True))
+        if target_os == "linux":
+            linux_install_copies(cfg.copies)
+            linux_install(locked, browsers)
+        else:
+            mac_install(locked, browsers, True)
         return
 
     # dev: open, let you Load unpacked / Reload, then lock again no matter what
@@ -1550,9 +1616,12 @@ def cmd_policy(args):
     install = (linux_install if target_os == "linux"
                else lambda pol, br: mac_install(pol, br, pol is locked))
     print(f"{paint('open', 'yellow', 'bold')}  {', '.join(browsers)}")
+    if target_os == "linux":
+        linux_install_copies(cfg.copies)
     install(opened, browsers)
+    where = f" from {EXT_COPY_ROOT}" if target_os == "linux" and cfg.copies else ""
     print(f"  reload {paint('chrome://policy', 'cyan')}, then load or reload in "
-          f"{paint('chrome://extensions', 'cyan')}")
+          f"{paint('chrome://extensions', 'cyan')}{where}")
     try:
         input(f"  {paint('enter', 'bold')} to lock ")
     except (EOFError, KeyboardInterrupt):

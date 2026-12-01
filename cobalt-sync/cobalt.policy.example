@@ -37,3 +37,6 @@ BLOCK_PROXIES=yes
 BLOCK_USER_CAS=yes
 # DnsOverHttpsMode=off: system DNS only, no DoH server set in the profile
 BLOCK_CUSTOM_DNS=yes
+# RemoteDebuggingAllowed=false: refuse --remote-debugging-port/-pipe, which
+# hand any local process full control of the browser (cookies included)
+BLOCK_REMOTE_DEBUGGING=yes
