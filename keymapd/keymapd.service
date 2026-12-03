@@ -1,0 +1,47 @@
+[Unit]
+Description=keymapd key remapper (per-app keymaps)
+
+[Service]
+# -u: the only non-root UID allowed to switch keymaps over the socket.
+ExecStart=/usr/local/bin/keymapd -u 1000 \
+    /dev/input/by-id/usb-RealTek_MCHOSE_L7_Ultra+_0123456789-if01-event-kbd \
+    /dev/input/by-id/usb-Telink_Wireless_Gaming_Keyboard-event-kbd
+# Exits 0 on the emergency combo and stays stopped; restarts if it crashes.
+Restart=on-failure
+RestartSec=2
+
+# Throwaway unprivileged user that can reach only input devices and uinput.
+DynamicUser=yes
+SupplementaryGroups=input uinput
+DevicePolicy=closed
+DeviceAllow=/dev/uinput rw
+DeviceAllow=char-input rw
+RuntimeDirectory=keymapd
+RuntimeDirectoryMode=0755
+
+# No network at all (Unix sockets on the filesystem still work).
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+SystemCallFilter=@system-service
+SystemCallArchitectures=native
+MemoryDenyWriteExecute=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+
+[Install]
+WantedBy=multi-user.target

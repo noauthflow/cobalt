@@ -1,0 +1,14 @@
+#!/bin/sh
+# Tell keymapd which app is focused in niri. Runs as you, with no device access.
+sock=${KEYMAPD_SOCK:-/run/keymapd/keymapd.sock}
+last=
+niri msg --json event-stream | while read -r _; do
+	app=$(niri msg --json focused-window | jq -r '.app_id // "none"' 2>/dev/null) || app=none
+	[ "$app" = "$last" ] && continue
+	# If keymapd isn't up yet, forget the last app so it is sent again on the next event.
+	if printf '%s\n' "$app" | ncat --send-only -U "$sock" 2>/dev/null; then
+		last=$app
+	else
+		last=
+	fi
+done
