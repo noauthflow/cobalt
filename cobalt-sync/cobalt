@@ -1175,7 +1175,7 @@ def strip_jsonc(text):
 def unpacked_ext_id(path, load_from=None):
     """(id, problem). The browser hashes realpath(dir), unless manifest.json
     has a "key", which then decides the ID. load_from: the folder the browser
-    actually loads it from (the root-owned copy on Linux)."""
+    actually loads it from (the root-owned copy)."""
     import base64
     real = os.path.realpath(path)
     manifest = os.path.join(real, "manifest.json")
@@ -1201,8 +1201,8 @@ class PolicyConfig:
     def __init__(self, env, target_os, strict=True):
         self.labels = {}            # id -> human label
         self.problems = {}          # id -> problem
-        self.load_from = {}         # id -> root-owned copy (Linux)
-        self.copies = []            # (source, root-owned copy) (Linux)
+        self.load_from = {}         # id -> root-owned copy
+        self.copies = []            # (source, root-owned copy)
         webstore = [(k[len("WEBSTORE_"):].lower(), v) for k, v in env.items()
                     if k.startswith("WEBSTORE_") and k != "WEBSTORE_MODE" and v]
         for name, eid in webstore:
@@ -1216,18 +1216,16 @@ class PolicyConfig:
         dirs = [p.strip() for p in env.get("UNPACKED_" + target_os.upper(), "").split(":") if p.strip()]
         for d in dirs:
             src = os.path.expanduser(os.path.expandvars(d))
-            load_from = None
-            if target_os == "linux":
-                real = os.path.realpath(src)
-                load_from = os.path.join(EXT_COPY_ROOT, os.path.basename(real.rstrip("/")))
-                if any(dst == load_from for _, dst in self.copies):
-                    die(f"{d}: another folder is also named {os.path.basename(load_from)}; rename one")
-                if os.path.isdir(real):
-                    self.copies.append((real, load_from))
-                elif strict:
-                    # an allowlisted path that doesn't exist is one anything
-                    # running as you can create
-                    die(f"{d}: folder missing; remove it from UNPACKED_LINUX")
+            real = os.path.realpath(src)
+            load_from = os.path.join(EXT_COPY_ROOT, os.path.basename(real.rstrip("/")))
+            if any(dst == load_from for _, dst in self.copies):
+                die(f"{d}: another folder is also named {os.path.basename(load_from)}; rename one")
+            if os.path.isdir(real):
+                self.copies.append((real, load_from))
+            elif strict:
+                # an allowlisted path that doesn't exist is one anything
+                # running as you can create
+                die(f"{d}: folder missing; remove it from UNPACKED_{target_os.upper()}")
             eid, problem = unpacked_ext_id(src, load_from)
             if eid is None:
                 die(f"{d}: {problem}")
@@ -1310,20 +1308,21 @@ def linux_install(policy, browsers):
     finally:
         os.unlink(tmp)
 
-def linux_install_copies(copies):
+def install_copies(copies):
     """(Re)create the root-owned copies of unpacked extensions: owned by
-    root, not writable by you, no .git, symlinks resolved."""
+    root, not writable by you, no .git, symlinks resolved. Group is 0
+    (root on Linux, wheel on macOS)."""
     import subprocess
     if not copies:
         return
     def run(*cmd, **kw):
         subprocess.run(list(cmd), check=True, **kw)
-    run("sudo", "install", "-d", "-m", "0755", "-o", "root", "-g", "root",
+    run("sudo", "install", "-d", "-m", "0755", "-o", "root", "-g", "0",
         os.path.dirname(EXT_COPY_ROOT), EXT_COPY_ROOT)
     for src, dest in copies:
         new = dest + ".new"
         run("sudo", "rm", "-rf", new)
-        run("sudo", "install", "-d", "-m", "0755", "-o", "root", "-g", "root", new)
+        run("sudo", "install", "-d", "-m", "0755", "-o", "root", "-g", "0", new)
         tar = subprocess.Popen(["tar", "-C", src, "-h", "--exclude=.git", "--exclude=./_metadata", "-cf", "-", "."],
                                stdout=subprocess.PIPE)
         try:
@@ -1333,7 +1332,7 @@ def linux_install_copies(copies):
             tar.stdout.close()
             if tar.wait():
                 die(f"couldn't read {src}")
-        run("sudo", "chown", "-R", "root:root", new)
+        run("sudo", "chown", "-R", "root:0", new)
         run("sudo", "chmod", "-R", "u=rwX,go=rX", new)
         run("sudo", "rm", "-rf", dest)
         run("sudo", "mv", new, dest)
@@ -1695,6 +1694,9 @@ def cmd_policy(args):
         else:
             print(f"remove {paint(POLICY_PROFILE_NAME, 'bold')} in "
                   f"System Settings › General › Device Management")
+            if os.path.exists(EXT_COPY_ROOT):
+                print(f"then delete the extension copies: "
+                      f"{paint(f'sudo rm -rf {EXT_COPY_ROOT}', 'cyan')}")
         return
 
     cfg = PolicyConfig(env, target_os, strict=target_os == host_os())
@@ -1717,8 +1719,8 @@ def cmd_policy(args):
         if args.dry:
             return
         print()
+        install_copies(cfg.copies)
         if target_os == "linux":
-            linux_install_copies(cfg.copies)
             linux_install(locked, browsers)
         else:
             mac_install(locked, browsers, True)
@@ -1730,10 +1732,9 @@ def cmd_policy(args):
     install = (linux_install if target_os == "linux"
                else lambda pol, br: mac_install(pol, br, pol is locked))
     print(f"{paint('open', 'yellow', 'bold')}  {', '.join(browsers)}")
-    if target_os == "linux":
-        linux_install_copies(cfg.copies)
+    install_copies(cfg.copies)
     install(opened, browsers)
-    where = f" from {EXT_COPY_ROOT}" if target_os == "linux" and cfg.copies else ""
+    where = f" from {EXT_COPY_ROOT}" if cfg.copies else ""
     print(f"  reload {paint('chrome://policy', 'cyan')}, then load or reload in "
           f"{paint('chrome://extensions', 'cyan')}{where}")
     try:

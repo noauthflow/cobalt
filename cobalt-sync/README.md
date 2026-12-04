@@ -83,15 +83,19 @@ commands:
 | edge | `com.microsoft.Edge` | `/etc/opt/edge/policies/managed` |
 
 **Linux:** writes `cobalt-policy.json` (root 0644) into each browser's dir via
-sudo, and removes the old `mp35n-extensions.json`. unpacked extensions are
-copied to `/usr/local/share/mp35n/extensions/<name>` (root-owned, no `.git`,
+sudo, and removes the old `mp35n-extensions.json`. `remove` deletes the
+extension copies (below) once no browser has a policy left.
+
+**unpacked extensions (both OSes):** copied via sudo to
+`/usr/local/share/mp35n/extensions/<name>` (owned by root, group 0, no `.git`,
 symlinks resolved) and the allowlist holds the IDs of those copies, so load
 them from there. an unpacked ID is a hash of the folder path, not the code: an
 allowlisted folder you can write would let anything running as you swap in an
 extension that reads every cookie. `apply` and `dev` refresh the copies; a
-missing folder or two folders with the same name is an error; `remove` deletes
-the copies once no browser has a policy left. leave `key` out of manifest.json
-on Linux, since it makes the ID independent of the path.
+missing folder or two folders with the same name is an error. leave `key` out
+of manifest.json, since it makes the ID independent of the path. on macOS,
+`remove` prints the `sudo rm` for the copies, since the profile is removed by
+hand.
 
 **macOS:** writes one configuration profile, *cobalt browser policy*
 (system scope, one payload per domain), to
