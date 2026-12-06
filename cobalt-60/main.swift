@@ -468,7 +468,9 @@ func refreshStripEars() {
     }
     let rad = CGFloat(stripRadius)
     for (w, display) in stripWindows {
-        guard let v = w.contentView as? StripView else { continue }
+        // a strip that's hidden or fading out keeps its last shape, so the
+        // wedges fade together with the bar instead of vanishing first
+        guard stripDisplays.contains(display), let v = w.contentView as? StripView else { continue }
         let db = CGDisplayBounds(display)
         var shapes: [CGRect] = []
         var wedges: [(CGPoint, Bool)] = []
@@ -506,7 +508,13 @@ func refreshStripEars() {
 
 func startEarTimer() {
     DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-        if stripOn, !stripDisplays.isEmpty { refreshStripEars() }
+        // visibility is checked here too, not just on the 2s heartbeat: a
+        // window closing must hide the strip in the same tick its wedges
+        // would change, or the bar lingers while the wedges are already gone
+        if stripOn {
+            let wanted = stripDisplaysWanted()
+            if wanted != stripDisplays { setStrips(wanted) } else if !wanted.isEmpty { refreshStripEars() }
+        }
         startEarTimer()
     }
 }
