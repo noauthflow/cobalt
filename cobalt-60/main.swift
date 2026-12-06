@@ -509,7 +509,7 @@ func makeCornerFillers() {
             // system chrome (layer ≥ 20); a floating-level patch up here used to
             // make elgiloy think a launcher overlay was open and swallow ctrl+tab
             w.level = NSWindow.Level(rawValue: 21)
-            w.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary]
+            w.collectionBehavior = [.canJoinAllSpaces, .transient, .fullScreenAuxiliary]
             w.alphaValue = 0
             w.contentView = CornerView(corner: corner, frame: NSRect(origin: .zero, size: rect.size))
             let display = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID ?? 0
@@ -799,7 +799,9 @@ func makeStrips() {
         // top; above the corner patches (21) and the dock (20). ≥ 20 keeps
         // elgiloy treating it as system chrome (see the corner filler note)
         w.level = NSWindow.Level(rawValue: NSWindow.Level.mainMenu.rawValue - 1)
-        w.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
+        // .transient, not .stationary: macOS hides it during Mission Control /
+        // Exposé (swipe up) and brings it back after. same for the tint + corners
+        w.collectionBehavior = [.canJoinAllSpaces, .transient, .ignoresCycle, .fullScreenAuxiliary]
         w.alphaValue = 0
         w.contentView = StripView(barH: h, frame: NSRect(origin: .zero, size: rect.size))
         let display = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID ?? 0
@@ -815,7 +817,7 @@ func makeStrips() {
             // level 26: above the menu bar (24) and its status items (25),
             // far below pop-up menus (101)
             t.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
-            t.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
+            t.collectionBehavior = [.canJoinAllSpaces, .transient, .ignoresCycle, .fullScreenAuxiliary]
             t.alphaValue = 0
             let tv = NSView(frame: NSRect(origin: .zero, size: bar.size))
             backdrop.frame = tv.bounds
