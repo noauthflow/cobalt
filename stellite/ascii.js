@@ -23,7 +23,7 @@ const SAT = 1.25 // colour push away from grey; aeolian's 1.8 was tuned for whit
                  // clouds and turns normal photos neon
 const BRIGHTEN = 1.0 // aeolian multiplies 1.12 on top; not needed full-stop
 
-function startAsciiArt(canvas, parent, srcs, background = '#353535', adj = { brightness: 100 }) {
+function startAsciiArt(canvas, parent, srcs, background = '#262928', adj = { brightness: 100 }) {
   const ctx = canvas.getContext('2d')
   const src = srcs[Math.floor(Math.random() * srcs.length)]
   const img = new Image()

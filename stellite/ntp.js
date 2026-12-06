@@ -87,7 +87,7 @@ const startAscii = () => {
   bg.style.backgroundImage = '';
   const wrap = $('artwrap');
   wrap.classList.remove('on');
-  stopAscii = startAsciiArt($('art'), wrap, S.photos, '#353535', S);
+  stopAscii = startAsciiArt($('art'), wrap, S.photos, '#262928', S);
   requestAnimationFrame(() => requestAnimationFrame(() => wrap.classList.add('on')));
 };
 

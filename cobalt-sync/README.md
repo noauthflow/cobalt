@@ -87,7 +87,8 @@ sudo, and removes the old `mp35n-extensions.json`. `remove` deletes the
 extension copies (below) once no browser has a policy left.
 
 **unpacked extensions (both OSes):** copied via sudo to
-`/usr/local/share/mp35n/extensions/<name>` (owned by root, group 0, no `.git`,
+`/Library/Application Support/cobalt/extensions/<name>` on macOS or
+`/usr/local/share/mp35n/extensions/<name>` on Linux (owned by root, group 0, no `.git`,
 symlinks resolved) and the allowlist holds the IDs of those copies, so load
 them from there. an unpacked ID is a hash of the folder path, not the code: an
 allowlisted folder you can write would let anything running as you swap in an

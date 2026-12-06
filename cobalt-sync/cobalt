@@ -8,6 +8,7 @@ import argparse
 import json
 import os
 import re
+import shlex
 import shutil
 import sqlite3
 import struct
@@ -1056,11 +1057,18 @@ POLICY_PROFILE_PATH = os.path.expanduser("~/Library/Caches/cobalt/policy.mobilec
 MAC_MANAGED_PREFS = "/Library/Managed Preferences"
 # written by the old mp35n/chrome-policy/apply-policy.sh; cleaned up on apply/remove
 LEGACY_LINUX_FILES = ("/etc/opt/chrome/policies/managed/mp35n-extensions.json",)
-# Linux: unpacked extensions load from root-owned copies here. Their ID is a
-# hash of the folder path, not the code, so an allowlisted folder you can
-# write would let anything running as you swap in an extension that reads
-# every cookie. Path kept from mp35n so already-loaded copies keep their IDs.
-EXT_COPY_ROOT = "/usr/local/share/mp35n/extensions"
+# Unpacked extensions load from root-owned copies here. Their ID is a hash
+# of the folder path, not the code, so an allowlisted folder you can write
+# would let anything running as you swap in an extension that reads every
+# cookie. Every parent must be root-owned too, or the folder can be renamed
+# aside and replaced. Linux keeps the mp35n path so loaded copies keep their
+# IDs; macOS uses /Library/Application Support, which is reliably root-owned
+# (Homebrew installs have historically taken over /usr/local).
+EXT_COPY_ROOTS = {
+    "linux": "/usr/local/share/mp35n/extensions",
+    "macos": "/Library/Application Support/cobalt/extensions",
+}
+EXT_COPY_ROOT = EXT_COPY_ROOTS["macos" if sys.platform == "darwin" else "linux"]
 
 # browser -> (macOS preference domain, Linux managed-policy dir).
 # None = not verified; cobalt refuses instead of guessing a path the browser
@@ -1213,11 +1221,12 @@ class PolicyConfig:
         self.store_mode = env.get("WEBSTORE_MODE", "allowed")
         if self.store_mode not in ("allowed", "force_installed"):
             die(f"WEBSTORE_MODE={self.store_mode!r}: use allowed or force_installed")
+        copy_root = EXT_COPY_ROOTS[target_os]
         dirs = [p.strip() for p in env.get("UNPACKED_" + target_os.upper(), "").split(":") if p.strip()]
         for d in dirs:
             src = os.path.expanduser(os.path.expandvars(d))
             real = os.path.realpath(src)
-            load_from = os.path.join(EXT_COPY_ROOT, os.path.basename(real.rstrip("/")))
+            load_from = os.path.join(copy_root, os.path.basename(real.rstrip("/")))
             if any(dst == load_from for _, dst in self.copies):
                 die(f"{d}: another folder is also named {os.path.basename(load_from)}; rename one")
             if os.path.isdir(real):
@@ -1696,7 +1705,7 @@ def cmd_policy(args):
                   f"System Settings › General › Device Management")
             if os.path.exists(EXT_COPY_ROOT):
                 print(f"then delete the extension copies: "
-                      f"{paint(f'sudo rm -rf {EXT_COPY_ROOT}', 'cyan')}")
+                      f"{paint(f'sudo rm -rf {shlex.quote(EXT_COPY_ROOT)}', 'cyan')}")
         return
 
     cfg = PolicyConfig(env, target_os, strict=target_os == host_os())
