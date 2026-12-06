@@ -17,11 +17,15 @@ WEBSTORE_1PASSWORD=aeblfdkhhhdcdjpifhhbdiojplfjncoa
 WEBSTORE_MODE=allowed
 
 # --- Unpacked extensions ("Load unpacked") --------------------------------
-# Colon-separated directories, per OS. The ID is derived from the absolute
+# Colon-separated directories. UNPACKED_<OS> applies to every browser,
+# UNPACKED_<OS>_<BROWSER> to that browser only (OS: LINUX, MACOS; browser:
+# CHROME, CHROMIUM, HELIUM, BRAVE, EDGE). The ID is derived from the absolute
 # path (unless manifest.json has a "key"), so IDs differ per machine and
 # change if a folder moves. Re-run `cobalt policy apply` after changes.
 UNPACKED_LINUX=
 UNPACKED_MACOS=
+# UNPACKED_MACOS_CHROME=~/dev/ublock
+# UNPACKED_MACOS_HELIUM=
 
 # --- network lock ----------------------------------------------------------
 # Stops a process running as you from reading browser traffic (and cookies)

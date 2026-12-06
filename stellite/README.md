@@ -8,7 +8,7 @@ developer mode, or don't run it at all.
 
 **blank new tab page** (`blank.html` + `ntp.js`; gm3-styled with
 hand-rolled material design 3 tokens/components — no libraries, no build)
-- plain #353535 page, "New Tab" title. no tiles, no search box, no
+- plain #262928 page, "New Tab" title. no tiles, no search box, no
   google logo — the stock NTP phones home for those; this kills that.
 - inline SVG favicon (8-point starburst) via data URI.
 - **panel**: opens via the bottom-left fab, ctrl+c; esc or scrim click
@@ -40,7 +40,7 @@ hand-rolled material design 3 tokens/components — no libraries, no build)
   fade-in of the finished image. "mouse interactive" switch toggles the
   hover-scramble on/off — applied live (no restart; scrambled cells just
   heal, no new ones). only deltas vs aeolian: word is COBALT,
-  panel bg #353535, brightness applied via ctx.filter at sample time.
+  panel bg #262928, brightness applied via ctx.filter at sample time.
 - mv3 csp: no inline scripts — logic lives in `ntp.js`/`ascii.js`.
 
 **youtube shorts blocker** (`block.js` + `hide.css`, runs at document_start)

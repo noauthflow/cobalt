@@ -52,8 +52,10 @@ process running as you can't change it. everything in it comes from
 `~/.config/cobalt.policy` (see `cobalt.policy.example`):
 
 - **extension allowlist:** `WEBSTORE_<NAME>=<id>` lines, `WEBSTORE_MODE`
-  (`allowed`/`force_installed`), colon-separated `UNPACKED_LINUX` /
-  `UNPACKED_MACOS` folders. anything not listed is blocked, so malware editing
+  (`allowed`/`force_installed`), colon-separated unpacked folders in
+  `UNPACKED_<OS>` (every browser) and `UNPACKED_<OS>_<BROWSER>` (that browser
+  only), e.g. `UNPACKED_MACOS_CHROME`, `UNPACKED_LINUX_HELIUM`; an unknown
+  `UNPACKED_` key is an error. anything not listed is blocked, so malware editing
   a profile can't add a working extension. unpacked IDs are hashed from the
   folder's real path (or the manifest `key`), so re-apply after moving one.
 - **network lock**, each `yes`/`no` (missing = no):
@@ -94,7 +96,14 @@ them from there. an unpacked ID is a hash of the folder path, not the code: an
 allowlisted folder you can write would let anything running as you swap in an
 extension that reads every cookie. `apply` and `dev` refresh the copies; a
 missing folder or two folders with the same name is an error. leave `key` out
-of manifest.json, since it makes the ID independent of the path. on macOS,
+of manifest.json, since it makes the ID independent of the path. extensions the browser has to write into are the exception to "not
+writable": their top folder is sticky and world-writable (1777, like /tmp).
+that's themes (the browser saves `Cached Theme.pak` there; without it the theme
+is rebuilt on every launch, which wipes the `cobalt seed` color) and
+declarative_net_request blockers like uBlock Origin Lite (static rulesets are
+compiled into `_metadata/` there and don't load otherwise). the root-owned
+manifest, code and images still can't be replaced, and `Cached Theme.pak` or
+`_metadata/` in the source are never copied. on macOS,
 `remove` prints the `sudo rm` for the copies, since the profile is removed by
 hand.
 

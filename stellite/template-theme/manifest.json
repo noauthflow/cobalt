@@ -15,7 +15,7 @@
       // keeps tabs seamless (no drawn pill outlines) like the default dark theme.
       // tab_text MUST stay set: chrome's fallback for the active tab label when
       // absent is black, while inactive labels derive light — inverted contrast.
-      // ntp_background is pinned to #353535 to match the extension's
+      // ntp_background is pinned to #262928 to match the extension's
       // blank.html new tab page.
       "frame": [27, 27, 27],
       "frame_inactive": [23, 23, 23],
@@ -26,7 +26,7 @@
       "tab_text": [235, 235, 235],
       "bookmark_text": [216, 216, 216],
       "button_background": [34, 34, 34],
-      "ntp_background": [53, 53, 53],
+      "ntp_background": [38, 41, 40],
       "ntp_text": [216, 216, 216]
     }
   }
