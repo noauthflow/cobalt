@@ -24,7 +24,7 @@ one borderless, click-through window per display, sized to the menu bar (height 
 
 it's up on a display when `CGWindowListCopyWindowInfo` shows a visible layer-0 window overlapping it by at least 50×50 (skips invisible helper windows and slivers). it's hidden on true-fullscreen displays (the menu bar auto-hides there) and not created at all on displays whose menu bar is set to auto-hide. same update path as the corners: workspace notifications plus the 2s heartbeat. closing the last window inside an app fires no workspace notification, so that case fades out up to 2s late.
 
-**corner wedges:** any app window whose top edge sits flush under the menu bar (up to `STRIP_MAX_GAP`, 12px, below it) gets the strip extended down to meet it: the gap is filled and the two wedges between the bar and the window's rounded top corners are filleted along a `stripRadius` arc (default 16, `cobalt-60 strip radius <n>` to match your windows). wedges never paint over a window that's in front. the strip window is bar height + 12 + radius tall (transparent below the bar except for the wedges), and the wedges re-sync from the window list every 0.5s while the strip is up.
+**corner wedges:** any app window whose top edge sits flush under the menu bar (up to `strip.max_gap`, default 12px, below it) gets the strip extended down to meet it: the gap is filled and the two wedges between the bar and the window's rounded top corners are filleted along a `strip.radius` arc (default 16; `cobalt-60 set strip.radius <n>` to match your windows). wedges never paint over a window that's in front. the strip window is bar height + max gap + radius tall (transparent below the bar except for the wedges), and the wedges re-sync from the window list every 0.5s while the strip is up.
 
 with system settings → accessibility → display → reduce transparency on, the menu bar is opaque and covers the strip.
 
@@ -34,30 +34,60 @@ recolours the menu bar items themselves. a click-through window at level 26, jus
 
 both classes are private (undocumented) and looked up by name at runtime; if a macOS update drops them the tint logs why and disables itself. it's only up while the strip is, and fades with it: over bare wallpaper the multiply would tint the wallpaper too. it tints everything in the bar (clock, app menus, hover highlight), one colour for the lot, and expects a dark strip underneath.
 
+## config
+
+the file is the whole truth: `~/.config/cobalt-60.conf`. every feature and every knob it has is a key there, the daemon follows it live (within a second of a save, no restart; colour changes restyle in place), and the CLI is only a client that reads and edits it. it's a TOML subset, so editors highlight it:
+
+    theme = "mint"
+
+    [wall]
+    enabled = false
+    margin = 5
+    override = "shift"
+
+    [corners]
+    enabled = true
+    radius = 14
+    color = "000000"
+
+    [strip]
+    enabled = true
+    radius = 16
+    max_gap = 12
+
+    [tint]
+    enabled = true
+
+    [theme.mint]
+    strip = "0d1714"
+    opacity = 1
+    tint = "a6e3c4"
+
+a missing key means its default; `cobalt-60 keys` lists every key with its type, default and meaning, and `cobalt-60 get` shows the effective value of each. bad values never break anything: they fall back to the default and are reported with their line number by `cobalt-60 check`, `status` and the daemon log.
+
+themes are `[theme.<name>]` tables: `strip` (colour), `opacity` (0-1), `tint` (colour or `"none"`). first run writes `noir`, `lavender`, `ember`, `ocean`, `mint`, `rose` and `glass`; add your own by copying a table or with `cobalt-60 theme save <name>`. the tint multiplies everything in the bar, strip included, so a dark strip leaning the same hue as the tint looks cleanest.
+
+files from the earlier ini-style format (with a `[features]` table) are converted automatically, the original kept as `cobalt-60.conf.bak`.
+
 ## commands
 
-the installed binary is on your PATH, so it controls itself:
+    cobalt-60 get [key]            effective settings (or one), defaults marked
+    cobalt-60 set <key> <value>    write a key, e.g. set strip.radius 18
+    cobalt-60 unset <key>          remove a key (back to its default) or a theme table
+    cobalt-60 keys                 every key: type, default, meaning
+    cobalt-60 check                validate the file
+    cobalt-60 edit                 open it in $VISUAL / $EDITOR
+    cobalt-60 path                 print its path
 
-    cobalt-60 on            start the agent
-    cobalt-60 off           stop the agent (starts again at next login — the launchd plist stays)
-    cobalt-60 status        installed / loaded / running + per-feature state
-    cobalt-60 wall on|off   toggle the cursor boundary on its own
-    cobalt-60 corners on|off
-                            toggle the fullscreen corner filler on its own
-    cobalt-60 strip on|off  toggle the menu bar strip on its own
-    cobalt-60 strip color <hex>
-                            strip colour, e.g. 1a1033 (default 000000)
-    cobalt-60 strip opacity <0-1>
-                            strip opacity (default 0.35)
-    cobalt-60 strip radius <0-40>
-                            corner radius the wedges follow (default 16)
-    cobalt-60 strip reset   back to default colour, opacity + radius
-    cobalt-60 tint on|off   recolour the menu bar items (experimental, default off)
-    cobalt-60 tint <hex>    tint colour, turns the tint on (default ff6a00)
+    cobalt-60 theme                list themes with colour swatches (* = active)
+    cobalt-60 theme <name>         same as: set theme <name>
+    cobalt-60 theme save <name>    copy the active theme to a new one and switch to it
 
-the feature switches persist in the defaults domain `dev.cobalt.cobalt-60` (they survive logins and daemon restarts — stopping the agent with `off` does not reset them). toggling a switch bounces the daemon so it re-reads the state instantly. all three default to **on**.
+    cobalt-60 status               agent + what each feature is doing right now
+    cobalt-60 on | off             start / stop the agent (starts again at next login)
+    cobalt-60 reset                restart the agent
 
-`install.sh` and `install.sh uninstall` remain the way to install or remove the whole thing (binary + launchd agent).
+every write prints the exact line it changed. `install.sh` and `install.sh uninstall` install or remove the binary and launchd agent; uninstalling leaves the config file.
 
 ## install
 
@@ -75,6 +105,5 @@ the binary is installed to `~/.local/bin/cobalt-60` — that exact path is what 
 ## notes
 
 - logs: `/tmp/cobalt-60.err`
-- the margin is 5px — constant `TOP_MARGIN` in main.swift if you want to change it; the corner arc is `CORNER_RADIUS` (14px)
-- switch storage: `defaults write dev.cobalt.cobalt-60 wallEnabled -bool false`, `cornersEnabled` and `stripEnabled` do the same as the CLI toggles; `stripColor` (hex string), `stripOpacity` and `stripRadius` (floats) hold the strip look
+- wall margin, corner radius/colour, strip radius and max gap: all keys in the config (`cobalt-60 keys`)
 - shows up in system settings → general → login items → "allow in the background"
