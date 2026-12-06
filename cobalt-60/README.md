@@ -28,6 +28,12 @@ it's up on a display when `CGWindowListCopyWindowInfo` shows a visible layer-0 w
 
 with system settings → accessibility → display → reduce transparency on, the menu bar is opaque and covers the strip.
 
+### the tint (experimental)
+
+recolours the menu bar items themselves. a click-through window at level 26, just above the menu bar (24) and its status items (25) and far below pop-up menus (101), holds a `CABackdropLayer`: the QuartzCore layer macOS uses for its own behind-window vibrancy. it samples what the window server draws beneath it and runs a `multiplyColor` filter over it, so white items become the tint colour while the black strip stays black. no screen capture, no extra permission, no dependencies.
+
+both classes are private (undocumented) and looked up by name at runtime; if a macOS update drops them the tint logs why and disables itself. it's only up while the strip is, and fades with it: over bare wallpaper the multiply would tint the wallpaper too. it tints everything in the bar (clock, app menus, hover highlight), one colour for the lot, and expects a dark strip underneath.
+
 ## commands
 
 the installed binary is on your PATH, so it controls itself:
@@ -46,6 +52,8 @@ the installed binary is on your PATH, so it controls itself:
     cobalt-60 strip radius <0-40>
                             corner radius the wedges follow (default 16)
     cobalt-60 strip reset   back to default colour, opacity + radius
+    cobalt-60 tint on|off   recolour the menu bar items (experimental, default off)
+    cobalt-60 tint <hex>    tint colour, turns the tint on (default ff6a00)
 
 the feature switches persist in the defaults domain `dev.cobalt.cobalt-60` (they survive logins and daemon restarts — stopping the agent with `off` does not reset them). toggling a switch bounces the daemon so it re-reads the state instantly. all three default to **on**.
 

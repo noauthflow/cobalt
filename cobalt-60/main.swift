@@ -29,6 +29,9 @@ var stripColorHex = STRIP_DEFAULT_COLOR
 var stripOpacity = STRIP_DEFAULT_OPACITY
 let STRIP_DEFAULT_RADIUS = 16.0
 var stripRadius = STRIP_DEFAULT_RADIUS
+var tintOn = false
+let TINT_DEFAULT_COLOR = "ff6a00"
+var tintColorHex = TINT_DEFAULT_COLOR
 
 func loadFeatures() {
     let d = UserDefaults(suiteName: defaultsSuite) ?? .standard
@@ -38,6 +41,8 @@ func loadFeatures() {
     stripColorHex = d.string(forKey: "stripColor") ?? STRIP_DEFAULT_COLOR
     stripOpacity = d.object(forKey: "stripOpacity") as? Double ?? STRIP_DEFAULT_OPACITY
     stripRadius = d.object(forKey: "stripRadius") as? Double ?? STRIP_DEFAULT_RADIUS
+    tintOn = d.object(forKey: "tintEnabled") as? Bool ?? false
+    tintColorHex = d.string(forKey: "tintColor") ?? TINT_DEFAULT_COLOR
 }
 let label = "dev.cobalt.cobalt-60"
 let name = "cobalt-60"
@@ -391,8 +396,58 @@ final class StripView: NSView {
     }
 }
 
+// MARK: - menu bar tint (experimental)
+
+// recolours the menu bar's own items. a window just ABOVE the menu bar holds
+// a CABackdropLayer — the private QuartzCore layer macOS uses for its own
+// behind-window vibrancy — which samples whatever the window server draws
+// beneath it and runs a filter over it. the filter is a plain colour
+// multiply: white icons/text become the tint, the black strip stays black,
+// anti-aliased edges scale smoothly. click-through, and below pop-up menus
+// (level 101), so open menus keep their normal colours.
+//
+// private API: CABackdropLayer and CAFilter are looked up by name at
+// runtime. if a macOS update removes or renames them, the tint quietly
+// disables itself (logged) rather than crashing. only shown while the strip
+// is up — over bare wallpaper the multiply would tint the wallpaper too.
+
+var tintWindows: [CGDirectDisplayID: NSWindow] = [:]
+
+func tintCGColor() -> CGColor {
+    let (r, g, b) = parseHex(tintColorHex) ?? (1, 0.42, 0)
+    return CGColor(srgbRed: r, green: g, blue: b, alpha: 1)
+}
+
+func makeTintLayer() -> CALayer? {
+    guard let backdropClass = NSClassFromString("CABackdropLayer") as? CALayer.Type,
+          let filterClass = NSClassFromString("CAFilter") as? NSObject.Type else {
+        FileHandle.standardError.write("tint: CABackdropLayer/CAFilter not available on this macOS — tint disabled\n".data(using: .utf8)!)
+        return nil
+    }
+    let layer = backdropClass.init()
+    // sample other processes' windows, not just our own — without this the
+    // backdrop only sees content inside this window (nothing)
+    guard layer.responds(to: NSSelectorFromString("setWindowServerAware:")) else {
+        FileHandle.standardError.write("tint: backdrop layer has no windowServerAware — tint disabled\n".data(using: .utf8)!)
+        return nil
+    }
+    layer.setValue(true, forKey: "windowServerAware")
+    if layer.responds(to: NSSelectorFromString("setScale:")) { layer.setValue(1.0, forKey: "scale") }
+    let make = NSSelectorFromString("filterWithType:")
+    guard filterClass.responds(to: make),
+          let filter = filterClass.perform(make, with: "multiplyColor")?.takeUnretainedValue() as? NSObject else {
+        FileHandle.standardError.write("tint: CAFilter multiplyColor unavailable — tint disabled\n".data(using: .utf8)!)
+        return nil
+    }
+    filter.setValue(tintCGColor(), forKey: "inputColor")
+    layer.filters = [filter]
+    return layer
+}
+
 func makeStrips() {
     for (w, _) in stripWindows { w.orderOut(nil) }
+    for w in tintWindows.values { w.orderOut(nil) }
+    tintWindows = [:]
     stripWindows.removeAll()
     stripWantsShown.removeAll()
     stripDisplays = []
@@ -419,6 +474,26 @@ func makeStrips() {
         w.contentView = StripView(barH: h, frame: NSRect(origin: .zero, size: rect.size))
         let display = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID ?? 0
         stripWindows.append((w, display))
+
+        if tintOn, let backdrop = makeTintLayer() {
+            let bar = NSRect(x: f.minX, y: f.maxY - h, width: f.width, height: h)
+            let t = StripWindow(contentRect: bar, styleMask: [.borderless], backing: .buffered, defer: false)
+            t.backgroundColor = .clear
+            t.isOpaque = false
+            t.hasShadow = false
+            t.ignoresMouseEvents = true
+            // level 26: above the menu bar (24) and its status items (25),
+            // far below pop-up menus (101)
+            t.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
+            t.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
+            t.alphaValue = 0
+            let tv = NSView(frame: NSRect(origin: .zero, size: bar.size))
+            backdrop.frame = tv.bounds
+            tv.layer = backdrop // layer-hosting: set the layer before wantsLayer
+            tv.wantsLayer = true
+            t.contentView = tv
+            tintWindows[display] = t
+        }
         stripWantsShown.append(false)
     }
 }
@@ -526,24 +601,30 @@ func setStrips(_ wanted: Set<CGDirectDisplayID>, force: Bool = false) {
     for (i, entry) in stripWindows.enumerated() {
         let shown = wanted.contains(entry.display)
         stripWantsShown[i] = shown
-        let w = entry.window
-        if shown { w.orderFrontRegardless() }
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.25
-            w.animator().alphaValue = shown ? 1 : 0
-        }
-        if !shown {
-            // same live-state check as the corner filler — never a captured set
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak w] in
-                if let w, !stripDisplays.contains(entry.display) { w.orderOut(nil) }
+        // strip and its tint fade as one
+        for w in stripGroup(entry) {
+            if shown { w.orderFrontRegardless() }
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.25
+                w.animator().alphaValue = shown ? 1 : 0
+            }
+            if !shown {
+                // same live-state check as the corner filler — never a captured set
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak w] in
+                    if let w, !stripDisplays.contains(entry.display) { w.orderOut(nil) }
+                }
             }
         }
     }
 }
 
+func stripGroup(_ entry: (window: NSWindow, display: CGDirectDisplayID)) -> [NSWindow] {
+    [entry.window] + (tintWindows[entry.display].map { [$0] } ?? [])
+}
+
 func reconcileStrips() {
     for (i, entry) in stripWindows.enumerated() {
-        let w = entry.window
+      for w in stripGroup(entry) {
         if stripWantsShown[i] {
             if !w.isVisible || w.alphaValue < 0.99 {
                 w.orderFrontRegardless()
@@ -561,6 +642,7 @@ func reconcileStrips() {
                 if let w, i < stripWantsShown.count, !stripWantsShown[i] { w.orderOut(nil) }
             }
         }
+      }
     }
 }
 
@@ -767,6 +849,9 @@ func cmdStatus() {
         } else {
             print("strip:    disabled — menu bar shows bare wallpaper")
         }
+        print(tintOn
+            ? "tint:     on — menu bar items #\(tintColorHex) while the strip is up\(stripOn ? "" : " (inactive: strip is off)")"
+            : "tint:     off — menu bar items keep their system colour")
     } else if loaded {
         print("state:    down — launchd is retrying; check \(errLog)")
         if let tail = try? String(contentsOfFile: errLog, encoding: .utf8).suffix(200) {
@@ -775,7 +860,7 @@ func cmdStatus() {
     } else {
         print("state:    off (starts again at next login)")
     }
-    print("switches: wall \(wallOn ? "on" : "off") · corners \(cornersOn ? "on" : "off") · strip \(stripOn ? "on" : "off") (persisted)")
+    print("switches: wall \(wallOn ? "on" : "off") · corners \(cornersOn ? "on" : "off") · strip \(stripOn ? "on" : "off") · tint \(tintOn ? "on" : "off") (persisted)")
 }
 
 // MARK: - entry
@@ -828,6 +913,18 @@ case "strip":
     default:
         print(usage); exit(1)
     }
+case "tint":
+    loadFeatures()
+    guard args.count > 2 else { print("usage: cobalt-60 tint on|off|<hex>"); exit(1) }
+    switch args[2] {
+    case "on", "off":
+        toggleFeature(key: "tintEnabled", enable: args[2] == "on", name: "tint")
+    default:
+        guard parseHex(args[2]) != nil else { print("usage: cobalt-60 tint on|off|<hex>  (e.g. ff6a00 or #7aa2f7)"); exit(1) }
+        let hex = (args[2].hasPrefix("#") ? String(args[2].dropFirst()) : args[2]).lowercased()
+        (UserDefaults(suiteName: defaultsSuite) ?? .standard).set(hex, forKey: "tintColor")
+        toggleFeature(key: "tintEnabled", enable: true, name: "tint #\(hex)")
+    }
 default:
     print("""
     usage: cobalt-60 [command]
@@ -847,6 +944,9 @@ default:
       strip radius <0-40> window corner radius the corner wedges follow
                           (default \(STRIP_DEFAULT_RADIUS))
       strip reset         back to default colour, opacity + radius
+      tint on|off         recolour the menu bar items while the strip is up
+                          (experimental, private QuartzCore API)
+      tint <hex>          tint colour, turns the tint on (default \(TINT_DEFAULT_COLOR))
 
     switches persist across logins (defaults domain \(defaultsSuite));
     the daemon re-reads them on start, so toggling restarts it instantly.
