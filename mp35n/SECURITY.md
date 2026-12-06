@@ -68,7 +68,7 @@ D-Bus.
   still starts and mp35n never delivers, `35 run` kills it and locks.
 - **Allowlisted writable extension.** Unpacked extension IDs hash the folder
   path, not the code. `cobalt policy` now allowlists root-owned copies in
-  `/usr/local/share/mp35n/extensions/`; `35 run` refuses to start while an
+  `/usr/local/share/cobalt/extensions/`; `35 run` refuses to start while an
   allowed unpacked extension loads from a folder you can write.
 - **ptrace.** At `kernel.yama.ptrace_scope` 0 anything of yours can attach
   to Chrome after delivery (or to the daemon while it starts, before it is

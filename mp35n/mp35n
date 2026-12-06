@@ -1073,17 +1073,55 @@ def launch_guard(chrome):
                 "write, so anything running as you can change their code and "
                 "read every cookie: " + "; ".join(f"{n} ({p}: {w})" for n, p, w in bad)
                 + ". Run `cobalt policy dev` and load them "
-                "from /usr/local/share/mp35n/extensions instead.")
+                "from /usr/local/share/cobalt/extensions instead.")
     return None
 
 
-def tree_problems(path):
+# Top-level entries the browser itself writes into an unpacked extension.
+# `cobalt policy` makes such a folder root-owned and sticky (1777, like
+# /tmp) so the browser can create these while nothing running as you can
+# change, rename or delete the root-owned code.
+BROWSER_WRITTEN = {
+    "_metadata",          # compiled declarative_net_request rulesets
+    "Cached Theme.pak",   # theme images
+}
+
+
+def tree_problems(path, notes=None):
     """None if path and everything under it is root-owned, not writable by
-    group/others, with no symlinks; else a reason."""
-    why = trusted_path(path)
+    group/others, with no symlinks; else a reason. One exception: a sticky
+    world-writable top folder whose only entries not owned by root are
+    BROWSER_WRITTEN ones. Those can't hold code the extension runs, but
+    whatever runs as you can rewrite them (e.g. swap uBlock's compiled
+    filter rules), so their names are appended to notes."""
+    why = trusted_path(os.path.dirname(path) or "/")
     if why:
         return why
+    try:
+        st = os.lstat(path)
+    except OSError as e:
+        return f"{path}: {e}"
+    if stat.S_ISLNK(st.st_mode):
+        return f"{path} is a symlink"
+    if st.st_uid != 0:
+        return f"{path} is not root-owned"
+    sticky = bool(st.st_mode & stat.S_ISVTX)
+    if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH) and not sticky:
+        return f"{path} is group/world-writable"
     for top, dirs, files in os.walk(path, followlinks=False):
+        if top == path and sticky:
+            browser = [n for n in dirs + files if n in BROWSER_WRITTEN]
+            for n in browser:
+                p = os.path.join(top, n)
+                try:
+                    if os.path.islink(p):
+                        return f"{p} is a symlink"
+                except OSError as e:
+                    return f"{p}: {e}"
+                if notes is not None:
+                    notes.append(n)
+            dirs[:] = [n for n in dirs if n not in BROWSER_WRITTEN]
+            files = [n for n in files if n not in BROWSER_WRITTEN]
         for n in dirs + files:
             p = os.path.join(top, n)
             try:
@@ -1362,8 +1400,11 @@ def print_chrome_policy_status():
             where = source[len("unpacked "):] if source.startswith("unpacked ") else ""
             if where and tag != "blocked":
                 real = os.path.realpath(os.path.expanduser(where))
-                if tree_problems(real):
+                notes = []
+                if tree_problems(real, notes):
                     mark, tag = paint("⚠", "red"), "folder writable by you"
+                elif notes:
+                    tag = f"{', '.join(notes)} writable by you (no code)"
             extra = "  ".join(x for x in (tag, where) if x)
             print(f"    {mark} {name:<{width}}" + (f"  {paint(extra, 'dim')}" if extra else ""))
 

@@ -1057,15 +1057,17 @@ POLICY_PROFILE_PATH = os.path.expanduser("~/Library/Caches/cobalt/policy.mobilec
 MAC_MANAGED_PREFS = "/Library/Managed Preferences"
 # written by the old mp35n/chrome-policy/apply-policy.sh; cleaned up on apply/remove
 LEGACY_LINUX_FILES = ("/etc/opt/chrome/policies/managed/mp35n-extensions.json",)
+# extension copies from before the rename; cleaned up on apply/remove
+LEGACY_LINUX_DIRS = ("/usr/local/share/mp35n",)
 # Unpacked extensions load from root-owned copies here. Their ID is a hash
 # of the folder path, not the code, so an allowlisted folder you can write
 # would let anything running as you swap in an extension that reads every
 # cookie. Every parent must be root-owned too, or the folder can be renamed
-# aside and replaced. Linux keeps the mp35n path so loaded copies keep their
-# IDs; macOS uses /Library/Application Support, which is reliably root-owned
-# (Homebrew installs have historically taken over /usr/local).
+# aside and replaced. macOS uses /Library/Application Support, which is
+# reliably root-owned (Homebrew installs have historically taken over
+# /usr/local).
 EXT_COPY_ROOTS = {
-    "linux": "/usr/local/share/mp35n/extensions",
+    "linux": "/usr/local/share/cobalt/extensions",
     "macos": "/Library/Application Support/cobalt/extensions",
 }
 EXT_COPY_ROOT = EXT_COPY_ROOTS["macos" if sys.platform == "darwin" else "linux"]
@@ -1345,6 +1347,14 @@ def linux_install(policies):
                     print(f"  {paint('removed', 'dim')} {old}")
         finally:
             os.unlink(tmp)
+    linux_remove_legacy_dirs()
+
+def linux_remove_legacy_dirs():
+    import subprocess
+    for old in LEGACY_LINUX_DIRS:
+        if os.path.exists(old):
+            subprocess.run(["sudo", "rm", "-rf", old], check=True)
+            print(f"  {paint('removed', 'dim')} {old}")
 
 def browser_writes_into(src):
     """Why the browser must write into this extension's folder, or None.
@@ -1435,6 +1445,7 @@ def linux_remove(browsers):
     if not left and os.path.exists(EXT_COPY_ROOT):
         subprocess.run(["sudo", "rm", "-rf", EXT_COPY_ROOT], check=True)
         print(f"  {paint('removed', 'green')} {EXT_COPY_ROOT}")
+    linux_remove_legacy_dirs()
 
 def linux_installed(browser):
     """[(path, dict or error)]: every managed *.json the browser reads."""

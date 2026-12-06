@@ -86,7 +86,7 @@ are no zenity/rofi/askpass fallbacks. The dialog shows the fixed codeword
     /usr/share/xdg-desktop-portal/portals/mp35n.portal
     /etc/polkit-1/rules.d/50-mp35n.rules   lets the daemon freeze/thaw your own session scopes
     $XDG_RUNTIME_DIR/mp35n-frozen.json    what a running delivery froze (thawed after a crash)
-    /usr/local/share/mp35n/extensions/    root-owned unpacked extensions (cobalt policy)
+    /usr/local/share/cobalt/extensions/   root-owned unpacked extensions (cobalt policy)
     ~/.config/xdg-desktop-portal/portals.conf
     mp35n.portal                  portal descriptor (this folder)
 
