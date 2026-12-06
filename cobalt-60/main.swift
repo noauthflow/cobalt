@@ -22,11 +22,22 @@ let TOP_MARGIN: CGFloat = 5
 let defaultsSuite = "dev.cobalt.cobalt-60"
 var wallOn = true
 var cornersOn = true
+var stripOn = true
+let STRIP_DEFAULT_COLOR = "000000"
+let STRIP_DEFAULT_OPACITY = 0.35
+var stripColorHex = STRIP_DEFAULT_COLOR
+var stripOpacity = STRIP_DEFAULT_OPACITY
+let STRIP_DEFAULT_RADIUS = 16.0
+var stripRadius = STRIP_DEFAULT_RADIUS
 
 func loadFeatures() {
     let d = UserDefaults(suiteName: defaultsSuite) ?? .standard
     wallOn = d.object(forKey: "wallEnabled") as? Bool ?? true
     cornersOn = d.object(forKey: "cornersEnabled") as? Bool ?? true
+    stripOn = d.object(forKey: "stripEnabled") as? Bool ?? true
+    stripColorHex = d.string(forKey: "stripColor") ?? STRIP_DEFAULT_COLOR
+    stripOpacity = d.object(forKey: "stripOpacity") as? Double ?? STRIP_DEFAULT_OPACITY
+    stripRadius = d.object(forKey: "stripRadius") as? Double ?? STRIP_DEFAULT_RADIUS
 }
 let label = "dev.cobalt.cobalt-60"
 let name = "cobalt-60"
@@ -106,7 +117,6 @@ var cornerMasks: [CGDirectDisplayID: Int] = [:]
 // reconciles the windows' ACTUAL state (ordered in? alpha?) against this,
 // so a missed notification or a racing orderOut can never wedge the filler
 var cornerWantsShown: [Bool] = []
-var cornerEval: DispatchWorkItem?
 
 final class CornerView: NSView {
     let corner: Int // which screen corner this patch is: 0 TL, 1 TR, 2 BL, 3 BR
@@ -242,8 +252,9 @@ func reconcileCorners() {
 
 // safety net: every 2s recompute the truth from the window list and reconcile.
 // nothing event-driven is load-bearing for correctness anymore — a missed
-// notification degrades to a 2s-late corner update instead of a stuck state.
-func startCornerHeartbeat() {
+// notification degrades to a 2s-late update instead of a stuck state.
+// covers both the corner filler and the menu bar strip.
+func startOverlayHeartbeat() {
     DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
         if cornersOn {
             let truth = fullscreenCornerMasks()
@@ -253,7 +264,15 @@ func startCornerHeartbeat() {
                 reconcileCorners()
             }
         }
-        startCornerHeartbeat()
+        if stripOn {
+            let truth = stripDisplaysWanted()
+            if truth != stripDisplays {
+                setStrips(truth)
+            } else {
+                reconcileStrips()
+            }
+        }
+        startOverlayHeartbeat()
     }
 }
 
@@ -295,11 +314,264 @@ func fullscreenCornerMasks() -> [CGDirectDisplayID: Int] {
     return masks
 }
 
-func scheduleCornerUpdate() {
-    cornerEval?.cancel()
-    let item = DispatchWorkItem { setCorners(fullscreenCornerMasks()) }
-    cornerEval = item
+// MARK: - menu bar strip
+
+// a tinted band painted behind the menu bar items while any app window is
+// up on that display. sits one level under the menu bar (24), so the glass
+// menu bar draws its items on top of the strip and the strip sits on top of
+// the wallpaper — the native wallpaper (erythrite aerials included) keeps
+// rendering everywhere else. no window ⇒ strip fades out, bare wallpaper.
+// hidden on true-fullscreen displays (the menu bar is auto-hidden there) and
+// skipped on displays whose menu bar is set to auto-hide.
+
+var stripWindows: [(window: NSWindow, display: CGDirectDisplayID)] = []
+// displays whose strip is currently up
+var stripDisplays: Set<CGDirectDisplayID> = []
+// per-window desired visibility, parallel to stripWindows (heartbeat target)
+var stripWantsShown: [Bool] = []
+
+func parseHex(_ s: String) -> (CGFloat, CGFloat, CGFloat)? {
+    var h = s.trimmingCharacters(in: .whitespaces)
+    if h.hasPrefix("#") { h.removeFirst() }
+    guard h.count == 6, let v = UInt32(h, radix: 16) else { return nil }
+    return (CGFloat((v >> 16) & 0xff) / 255, CGFloat((v >> 8) & 0xff) / 255, CGFloat(v & 0xff) / 255)
+}
+
+func stripColor() -> CGColor {
+    let (r, g, b) = parseHex(stripColorHex) ?? (0, 0, 0)
+    return CGColor(srgbRed: r, green: g, blue: b, alpha: CGFloat(max(0, min(1, stripOpacity))))
+}
+
+// AppKit shoves windows out from under the menu bar when they're ordered in;
+// the strip has to sit exactly there, so opt out of that constraint
+final class StripWindow: NSWindow {
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
+}
+
+// how far below the menu bar a window's top edge may sit and still get the
+// strip extended down to meet it (the gap is filled, corners filleted)
+let STRIP_MAX_GAP: CGFloat = 12
+
+// the band itself, plus "ears": for every app window whose top edge sits
+// flush under the menu bar, the strip fills any gap down to it and the two
+// wedges between the bar and the window's rounded top corners — so the
+// strip flows into the window instead of leaving wallpaper in the corners.
+// flipped, so coordinates match CG (y down from the top of the display).
+final class StripView: NSView {
+    let barH: CGFloat
+    var shapes: [CGRect] = []          // gap fills, view coords
+    var wedges: [(CGPoint, Bool)] = [] // window top corner, isLeft
+    init(barH: CGFloat, frame rect: NSRect) {
+        self.barH = barH
+        super.init(frame: rect)
+    }
+    required init?(coder: NSCoder) { fatalError("unsupported") }
+    override var isFlipped: Bool { true }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        let r = CGFloat(stripRadius)
+        // one path, one fill — pieces never double up the tint where they meet
+        let path = CGMutablePath()
+        path.addRect(CGRect(x: 0, y: 0, width: bounds.width, height: barH))
+        for g in shapes { path.addRect(g) }
+        for (p, left) in wedges {
+            // corner → along the top edge by r → the window's rounding arc
+            // (centre r in from the corner) → down the side → corner
+            let along = CGPoint(x: left ? p.x + r : p.x - r, y: p.y)
+            let down = CGPoint(x: p.x, y: p.y + r)
+            path.move(to: p)
+            path.addLine(to: along)
+            path.addArc(tangent1End: p, tangent2End: down, radius: r)
+            path.closeSubpath()
+        }
+        ctx.addPath(path)
+        ctx.setFillColor(stripColor())
+        ctx.fillPath(using: .winding)
+    }
+}
+
+func makeStrips() {
+    for (w, _) in stripWindows { w.orderOut(nil) }
+    stripWindows.removeAll()
+    stripWantsShown.removeAll()
+    stripDisplays = []
+    for screen in NSScreen.screens {
+        let f = screen.frame
+        // menu bar height straight from the screen — taller on notched displays,
+        // 0 when the menu bar auto-hides (nothing to paint behind then)
+        let h = f.maxY - screen.visibleFrame.maxY
+        guard h > 0 else { continue }
+        // taller than the bar: room below for the gap fill + corner wedges
+        let fullH = h + STRIP_MAX_GAP + CGFloat(stripRadius)
+        let rect = NSRect(x: f.minX, y: f.maxY - fullH, width: f.width, height: fullH)
+        let w = StripWindow(contentRect: rect, styleMask: [.borderless], backing: .buffered, defer: false)
+        w.backgroundColor = .clear
+        w.isOpaque = false
+        w.hasShadow = false
+        w.ignoresMouseEvents = true
+        // level 23: directly under the menu bar (24) so its items render on
+        // top; above the corner patches (21) and the dock (20). ≥ 20 keeps
+        // elgiloy treating it as system chrome (see the corner filler note)
+        w.level = NSWindow.Level(rawValue: NSWindow.Level.mainMenu.rawValue - 1)
+        w.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
+        w.alphaValue = 0
+        w.contentView = StripView(barH: h, frame: NSRect(origin: .zero, size: rect.size))
+        let display = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID ?? 0
+        stripWindows.append((w, display))
+        stripWantsShown.append(false)
+    }
+}
+
+// displays that should show the strip: any real app window (layer 0, visible,
+// not a sliver) on them, and not in true fullscreen
+func stripDisplaysWanted() -> Set<CGDirectDisplayID> {
+    guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return [] }
+    let me = Int(getpid())
+    let rects: [CGRect] = list.compactMap { d in
+        guard (d[kCGWindowLayer as String] as? Int) == 0,
+              (d[kCGWindowAlpha as String] as? Double ?? 1) > 0.01,
+              (d[kCGWindowOwnerPID as String] as? Int) != me,
+              let b = d[kCGWindowBounds as String] as? [String: NSNumber] else { return nil }
+        return CGRect(x: b["X"]?.doubleValue ?? 0, y: b["Y"]?.doubleValue ?? 0,
+                      width: b["Width"]?.doubleValue ?? 0, height: b["Height"]?.doubleValue ?? 0)
+    }
+    let fullscreen = fullscreenCornerMasks()
+    var out: Set<CGDirectDisplayID> = []
+    for screen in NSScreen.screens {
+        guard let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID else { continue }
+        if fullscreen[id] == 0b1111 { continue }
+        let db = CGDisplayBounds(id)
+        // ignore invisible helper windows and slivers: needs a real 50×50 overlap
+        if rects.contains(where: { let i = $0.intersection(db); return !i.isNull && i.width >= 50 && i.height >= 50 }) {
+            out.insert(id)
+        }
+    }
+    return out
+}
+
+// recompute each strip's ears from the live window list. cheap (one
+// CGWindowList call), run every 0.5s while the strip is on so the ears keep
+// up with windows being moved or resized.
+func refreshStripEars() {
+    guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return }
+    let me = Int(getpid())
+    // front-to-back, as CGWindowList returns them
+    let rects: [CGRect] = list.compactMap { d in
+        guard (d[kCGWindowLayer as String] as? Int) == 0,
+              (d[kCGWindowAlpha as String] as? Double ?? 1) > 0.01,
+              (d[kCGWindowOwnerPID as String] as? Int) != me,
+              let b = d[kCGWindowBounds as String] as? [String: NSNumber] else { return nil }
+        let r = CGRect(x: b["X"]?.doubleValue ?? 0, y: b["Y"]?.doubleValue ?? 0,
+                       width: b["Width"]?.doubleValue ?? 0, height: b["Height"]?.doubleValue ?? 0)
+        return r.width >= 50 && r.height >= 50 ? r : nil
+    }
+    let rad = CGFloat(stripRadius)
+    for (w, display) in stripWindows {
+        guard let v = w.contentView as? StripView else { continue }
+        let db = CGDisplayBounds(display)
+        var shapes: [CGRect] = []
+        var wedges: [(CGPoint, Bool)] = []
+        for (i, g) in rects.enumerated() {
+            // window rect in the strip's coordinates (y down from display top)
+            let r = g.offsetBy(dx: -db.minX, dy: -db.minY)
+            let gap = r.minY - v.barH
+            guard gap >= -2, gap <= STRIP_MAX_GAP,
+                  r.maxX > 0, r.minX < db.width else { continue }
+            let front = rects[..<i].map { $0.offsetBy(dx: -db.minX, dy: -db.minY) }
+            // never paint over a window that's in front of this one
+            func covered(_ x: CGRect) -> Bool { front.contains { $0.intersects(x) } }
+            if gap > 0 {
+                let fill = CGRect(x: r.minX, y: v.barH, width: r.width, height: gap)
+                if !covered(fill.insetBy(dx: rad, dy: 0)) { shapes.append(fill) }
+            }
+            for left in [true, false] {
+                let p = CGPoint(x: left ? r.minX : r.maxX, y: r.minY)
+                let probe = CGRect(x: left ? p.x + 1 : p.x - 2, y: p.y + 1, width: 1, height: 1)
+                if !front.contains(where: { $0.contains(probe.origin) && $0 != r }) {
+                    wedges.append((p, left))
+                }
+            }
+        }
+        let changed = shapes != v.shapes
+            || wedges.count != v.wedges.count
+            || zip(wedges, v.wedges).contains { $0.0 != $1.0 || $0.1 != $1.1 }
+        if changed {
+            v.shapes = shapes
+            v.wedges = wedges
+            v.needsDisplay = true
+        }
+    }
+}
+
+func startEarTimer() {
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+        if stripOn, !stripDisplays.isEmpty { refreshStripEars() }
+        startEarTimer()
+    }
+}
+
+func setStrips(_ wanted: Set<CGDirectDisplayID>, force: Bool = false) {
+    guard force || wanted != stripDisplays else { return }
+    stripDisplays = wanted
+    refreshStripEars()
+    for (i, entry) in stripWindows.enumerated() {
+        let shown = wanted.contains(entry.display)
+        stripWantsShown[i] = shown
+        let w = entry.window
+        if shown { w.orderFrontRegardless() }
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.25
+            w.animator().alphaValue = shown ? 1 : 0
+        }
+        if !shown {
+            // same live-state check as the corner filler — never a captured set
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak w] in
+                if let w, !stripDisplays.contains(entry.display) { w.orderOut(nil) }
+            }
+        }
+    }
+}
+
+func reconcileStrips() {
+    for (i, entry) in stripWindows.enumerated() {
+        let w = entry.window
+        if stripWantsShown[i] {
+            if !w.isVisible || w.alphaValue < 0.99 {
+                w.orderFrontRegardless()
+                NSAnimationContext.runAnimationGroup { ctx in
+                    ctx.duration = 0.25
+                    w.animator().alphaValue = 1
+                }
+            }
+        } else if w.isVisible && w.alphaValue > 0.01 {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.25
+                w.animator().alphaValue = 0
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak w] in
+                if let w, i < stripWantsShown.count, !stripWantsShown[i] { w.orderOut(nil) }
+            }
+        }
+    }
+}
+
+var overlayEval: DispatchWorkItem?
+
+func scheduleOverlayUpdate() {
+    overlayEval?.cancel()
+    let item = DispatchWorkItem {
+        if cornersOn { setCorners(fullscreenCornerMasks()) }
+        if stripOn { setStrips(stripDisplaysWanted()) }
+    }
+    overlayEval = item
     DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: item)
+}
+
+func rebuildOverlays() {
+    if cornersOn { makeCornerFillers() }
+    if stripOn { makeStrips() }
+    scheduleOverlayUpdate()
 }
 
 // MARK: - daemon
@@ -316,40 +588,39 @@ func runDaemon() -> Never {
     for delay in [0.5, 3.0] {
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
             recomputeMinY()
-            if cornersOn {
-                makeCornerFillers()
-                scheduleCornerUpdate()
-            }
+            rebuildOverlays()
         }
     }
-    // recompute on display changes (resolution switch, monitor plug/unplug)
+    // recompute on display changes (resolution switch, monitor plug/unplug,
+    // menu bar auto-hide toggled)
     NotificationCenter.default.addObserver(
         forName: NSApplication.didChangeScreenParametersNotification,
         object: nil, queue: nil
     ) { _ in
         recomputeMinY()
-        if cornersOn {
-            makeCornerFillers()
-            scheduleCornerUpdate()
-        }
+        rebuildOverlays()
     }
 
     if cornersOn { makeCornerFillers() }
-    if cornersOn { startCornerHeartbeat() }
+    if stripOn { makeStrips() }
+    if cornersOn || stripOn { startOverlayHeartbeat() }
+    if stripOn { startEarTimer() }
 
-    // corner updates are driven by workspace events (space change, app
-    // activate/quit — entering/exiting fullscreen always fires one of these).
-    // only observed when the corner filler is enabled.
-    if cornersOn {
+    // overlay updates are driven by workspace events (space change, app
+    // activate/launch/quit/hide — entering/exiting fullscreen always fires one
+    // of these). a window closed inside the active app fires none; the 2s
+    // heartbeat picks that up. only observed when an overlay is enabled.
+    if cornersOn || stripOn {
         let wnc = NSWorkspace.shared.notificationCenter
         let observers = [
-            wnc.addObserver(forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: nil) { _ in scheduleCornerUpdate() },
-            wnc.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: nil) { _ in scheduleCornerUpdate() },
-            wnc.addObserver(forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: nil) { _ in scheduleCornerUpdate() },
+            wnc.addObserver(forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: nil) { _ in scheduleOverlayUpdate() },
+            wnc.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: nil) { _ in scheduleOverlayUpdate() },
+            wnc.addObserver(forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: nil) { _ in scheduleOverlayUpdate() },
+            wnc.addObserver(forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: nil) { _ in scheduleOverlayUpdate() },
             // hide/unhide (Cmd+H) used to be covered only indirectly by the
             // activate events; ghostty-style hide/show is exactly this path
-            wnc.addObserver(forName: NSWorkspace.didHideApplicationNotification, object: nil, queue: nil) { _ in scheduleCornerUpdate() },
-            wnc.addObserver(forName: NSWorkspace.didUnhideApplicationNotification, object: nil, queue: nil) { _ in scheduleCornerUpdate() },
+            wnc.addObserver(forName: NSWorkspace.didHideApplicationNotification, object: nil, queue: nil) { _ in scheduleOverlayUpdate() },
+            wnc.addObserver(forName: NSWorkspace.didUnhideApplicationNotification, object: nil, queue: nil) { _ in scheduleOverlayUpdate() },
         ]
         _ = observers // keep alive for the life of the process
     }
@@ -412,7 +683,7 @@ func cmdOn() {
     }
     sh("launchctl kickstart -k \(gui)/\(label)")
     print(daemonRunning()
-        ? "agent is up — wall: \(wallOn ? "on" : "off"), corners: \(cornersOn ? "on" : "off")"
+        ? "agent is up — wall: \(wallOn ? "on" : "off"), corners: \(cornersOn ? "on" : "off"), strip: \(stripOn ? "on" : "off")"
         : "starting… if it won't stay up, check \(errLog) (usually a missing accessibility grant)")
 }
 
@@ -482,6 +753,12 @@ func cmdStatus() {
         } else {
             print("corners:  disabled — fullscreen cutouts show wallpaper")
         }
+        if stripOn {
+            let up = stripDisplaysWanted().count
+            print("strip:    on — #\(stripColorHex) @ \(stripOpacity) behind the menu bar (\(up) of \(NSScreen.screens.count) displays have app windows)")
+        } else {
+            print("strip:    disabled — menu bar shows bare wallpaper")
+        }
     } else if loaded {
         print("state:    down — launchd is retrying; check \(errLog)")
         if let tail = try? String(contentsOfFile: errLog, encoding: .utf8).suffix(200) {
@@ -490,7 +767,7 @@ func cmdStatus() {
     } else {
         print("state:    off (starts again at next login)")
     }
-    print("switches: wall \(wallOn ? "on" : "off") · corners \(cornersOn ? "on" : "off") (persisted)")
+    print("switches: wall \(wallOn ? "on" : "off") · corners \(cornersOn ? "on" : "off") · strip \(stripOn ? "on" : "off") (persisted)")
 }
 
 // MARK: - entry
@@ -514,6 +791,35 @@ case "corners", "corner":
         print("usage: cobalt-60 corners on|off"); exit(1)
     }
     toggleFeature(key: "cornersEnabled", enable: args[2] == "on", name: "corners")
+case "strip":
+    loadFeatures()
+    let usage = "usage: cobalt-60 strip on|off | color <hex> | opacity <0-1> | radius <0-40> | reset"
+    guard args.count > 2 else { print(usage); exit(1) }
+    let d = UserDefaults(suiteName: defaultsSuite) ?? .standard
+    switch args[2] {
+    case "on", "off":
+        toggleFeature(key: "stripEnabled", enable: args[2] == "on", name: "strip")
+    case "color", "colour":
+        guard args.count > 3, parseHex(args[3]) != nil else { print("usage: cobalt-60 strip color <hex>  (e.g. 1a1033 or #ff6a00)"); exit(1) }
+        let hex = args[3].hasPrefix("#") ? String(args[3].dropFirst()) : args[3]
+        d.set(hex.lowercased(), forKey: "stripColor")
+        toggleFeature(key: "stripEnabled", enable: true, name: "strip color #\(hex.lowercased())")
+    case "opacity":
+        guard args.count > 3, let o = Double(args[3]), (0...1).contains(o) else { print("usage: cobalt-60 strip opacity <0-1>"); exit(1) }
+        d.set(o, forKey: "stripOpacity")
+        toggleFeature(key: "stripEnabled", enable: true, name: "strip opacity \(o)")
+    case "radius":
+        guard args.count > 3, let r = Double(args[3]), (0...40).contains(r) else { print("usage: cobalt-60 strip radius <0-40>  (window corner radius the wedges follow)"); exit(1) }
+        d.set(r, forKey: "stripRadius")
+        toggleFeature(key: "stripEnabled", enable: true, name: "strip radius \(r)")
+    case "reset":
+        d.removeObject(forKey: "stripColor")
+        d.removeObject(forKey: "stripOpacity")
+        d.removeObject(forKey: "stripRadius")
+        toggleFeature(key: "stripEnabled", enable: true, name: "strip #\(STRIP_DEFAULT_COLOR) @ \(STRIP_DEFAULT_OPACITY)")
+    default:
+        print(usage); exit(1)
+    }
 default:
     print("""
     usage: cobalt-60 [command]
@@ -526,6 +832,13 @@ default:
       status              installed / loaded / running + per-feature state
       wall on|off         toggle the cursor boundary on its own
       corners on|off      toggle the fullscreen corner filler on its own
+      strip on|off        toggle the tint behind the menu bar (shown while
+                          app windows are open)
+      strip color <hex>   strip colour, e.g. 1a1033 (default \(STRIP_DEFAULT_COLOR))
+      strip opacity <0-1> strip opacity (default \(STRIP_DEFAULT_OPACITY))
+      strip radius <0-40> window corner radius the corner wedges follow
+                          (default \(STRIP_DEFAULT_RADIUS))
+      strip reset         back to default colour, opacity + radius
 
     switches persist across logins (defaults domain \(defaultsSuite));
     the daemon re-reads them on start, so toggling restarts it instantly.
