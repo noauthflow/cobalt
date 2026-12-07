@@ -80,7 +80,7 @@ commands:
 |---|---|---|
 | chrome | `com.google.Chrome` | `/etc/opt/chrome/policies/managed` |
 | chromium | `org.chromium.Chromium` | `/etc/chromium/policies/managed` |
-| helium | `net.imput.helium` | not verified yet, refused |
+| helium | `net.imput.helium` | `/etc/chromium/policies/managed` (shared with chromium: same policy or apply one) |
 | brave | `com.brave.Browser` | `/etc/brave/policies/managed` |
 | edge | `com.microsoft.Edge` | `/etc/opt/edge/policies/managed` |
 

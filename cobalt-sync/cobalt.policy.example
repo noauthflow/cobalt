@@ -4,7 +4,7 @@
 # Plain KEY=VALUE lines. Not executed by a shell; `~` and `$HOME` expand.
 
 # Browsers `cobalt policy` targets when you don't name any.
-# Supported: chrome chromium helium brave edge (helium: macOS only so far)
+# Supported: chrome chromium helium brave edge
 BROWSERS=chrome
 
 # --- Web Store extensions -------------------------------------------------

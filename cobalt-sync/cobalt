@@ -101,7 +101,7 @@ def browser_roots():
         "chrome-beta":   os.path.join(base, "google-chrome-beta"),
         "chrome-dev":    os.path.join(base, "google-chrome-unstable"),
         "chromium":      os.path.join(base, "chromium"),
-        "helium":        os.path.join(base, "helium"),
+        "helium":        os.path.join(base, "net.imput.helium"),
         "brave":         os.path.join(base, "BraveSoftware/Brave-Browser"),
         "edge":          os.path.join(base, "microsoft-edge"),
         "edge-beta":     os.path.join(base, "microsoft-edge-beta"),
@@ -1075,10 +1075,12 @@ EXT_COPY_ROOT = EXT_COPY_ROOTS["macos" if sys.platform == "darwin" else "linux"]
 # browser -> (macOS preference domain, Linux managed-policy dir).
 # None = not verified; cobalt refuses instead of guessing a path the browser
 # never reads (which would look installed but protect nothing).
+# Helium on Linux is Chromium-branded: its binary has /etc/chromium/policies
+# baked in (and no other policy path), so it shares Chromium's dir.
 POLICY_TARGETS = {
     "chrome":   ("com.google.Chrome",     "/etc/opt/chrome/policies/managed"),
     "chromium": ("org.chromium.Chromium", "/etc/chromium/policies/managed"),
-    "helium":   ("net.imput.helium",      None),
+    "helium":   ("net.imput.helium",      "/etc/chromium/policies/managed"),
     "brave":    ("com.brave.Browser",     "/etc/brave/policies/managed"),
     "edge":     ("com.microsoft.Edge",    "/etc/opt/edge/policies/managed"),
 }
@@ -1329,8 +1331,18 @@ def linux_dirs(browsers):
     return list(dict.fromkeys(POLICY_TARGETS[b][1] for b in browsers))
 
 def linux_install(policies):
-    """policies: {browser: policy}; each browser has its own dir."""
+    """policies: {browser: policy}. Browsers sharing a dir (chromium and
+    helium) share one file, so they must want the same policy."""
     import subprocess
+    by_dir = {}
+    for browser, policy in policies.items():
+        d = POLICY_TARGETS[browser][1]
+        other = by_dir.setdefault(d, (browser, policy))
+        if other[1] != policy:
+            die(f"{other[0]} and {browser} both read {d}, but the config gives "
+                "them different policies (UNPACKED_LINUX_<BROWSER>); make them "
+                "match or apply only one")
+    policies = {b: p for b, p in by_dir.values()}
     for browser, policy in policies.items():
         d = POLICY_TARGETS[browser][1]
         with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
