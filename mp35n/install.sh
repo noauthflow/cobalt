@@ -25,6 +25,12 @@ USER_GROUP="$(id -gn)"
 USER_UID="$(id -u)"
 DESKTOP="$HOME/.local/share/applications/google-chrome.desktop"
 OLD_DESKTOP="$HOME/.local/share/applications/mp35n-chrome.desktop"
+# Helium: the menu entry, and a hidden org.chromium.Chromium.desktop. Helium
+# names its scope app-org.chromium.Chromium-<pid>; the portal only reports
+# that app ID when a matching desktop file exists (Google ships
+# com.google.Chrome.desktop for the same reason). Both go through 35 run.
+HELIUM_DESKTOP="$HOME/.local/share/applications/helium.desktop"
+HELIUM_ID_DESKTOP="$HOME/.local/share/applications/org.chromium.Chromium.desktop"
 PORTAL_DEST="/usr/share/xdg-desktop-portal/portals/mp35n.portal"
 PORTAL_CONF="$HOME/.config/xdg-desktop-portal/portals.conf"
 LIBDIR="/usr/local/lib/mp35n"
@@ -39,7 +45,8 @@ if [[ "${1:-}" == "uninstall" ]]; then
   sudo rm -f "$SYSUNIT" "$SYSSOCK" "$VAULTUNIT" "$VAULTSOCK"
   sudo systemctl daemon-reload
   systemctl --user disable --now "$NAME.service" 2>/dev/null || true
-  rm -f "$OLD_UNIT" "$OLD_DBUS" "$OLD_SOCK" "$ALIAS" "$BIN" "$DESKTOP" "$OLD_DESKTOP"
+  rm -f "$OLD_UNIT" "$OLD_DBUS" "$OLD_SOCK" "$ALIAS" "$BIN" "$DESKTOP" "$OLD_DESKTOP" \
+    "$HELIUM_DESKTOP" "$HELIUM_ID_DESKTOP"
   sudo rm -f "$LIB"
   sudo rmdir "$LIBDIR" 2>/dev/null || true
   sudo rm -f "$PORTAL_DEST" "$POLKIT_RULE"
@@ -184,6 +191,28 @@ Categories=Network;WebBrowser;
 MimeType=text/html;text/xml;application/xhtml_xml;x-scheme-handler/http;x-scheme-handler/https;
 EOF
 fi
+
+# Helium (installed by ansible: /usr/local/bin/helium + its desktop entry)
+UPSTREAM_HELIUM=/usr/local/share/applications/helium.desktop
+if [[ -f "$UPSTREAM_HELIUM" ]]; then
+  sed -e "s|^Exec=/usr/local/bin/helium|Exec=$HOME/.local/bin/35 run helium|" \
+      "$UPSTREAM_HELIUM" > "$HELIUM_DESKTOP"
+  if grep '^Exec=' "$HELIUM_DESKTOP" | grep -qv '35 run helium'; then
+    echo "warning: $HELIUM_DESKTOP has an Exec line that bypasses 35 run"
+  fi
+  cat > "$HELIUM_ID_DESKTOP" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Helium
+Comment=App ID for the desktop portal (mp35n); launches through 35 run
+Exec=$HOME/.local/bin/35 run helium %U
+Icon=helium
+Terminal=false
+NoDisplay=true
+EOF
+else
+  rm -f "$HELIUM_DESKTOP" "$HELIUM_ID_DESKTOP"
+fi
 update-desktop-database "$HOME/.local/share/applications" 2>/dev/null || true
 
 sudo install -D -m 0644 -o root -g root "$PWD/mp35n.portal" "$PORTAL_DEST"
@@ -215,6 +244,9 @@ echo "units:     $SYSSOCK, $SYSUNIT (root-owned, runs as $USER_NAME)"
 echo "vault:     ~/.config/35vault.json"
 echo "socket:    /run/mp35n/control.sock"
 echo "desktop:   $DESKTOP (menu/rofi entry -> 35 run)"
+if [[ -f "$HELIUM_DESKTOP" ]]; then
+  echo "desktop:   $HELIUM_DESKTOP, $HELIUM_ID_DESKTOP (-> 35 run helium)"
+fi
 echo "portal:    $PORTAL_DEST"
 echo "polkit:    $POLKIT_RULE (freeze/thaw session scopes during delivery)"
 echo

@@ -26,6 +26,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import socket
 import stat
 import struct
@@ -59,9 +60,9 @@ PORTAL_UNIT = "xdg-desktop-portal.service"
 PORTAL_BINARIES = ("/usr/libexec/xdg-desktop-portal",
                    "/usr/lib/xdg-desktop-portal")
 
-# The only binaries that may receive the key. Root-owned paths baked into
-# this root-owned script; nothing user-writable decides what Chrome is.
-CHROME_BINARIES = ("/opt/google/chrome/chrome",)
+# The browsers that may receive a key are the BROWSERS table further down:
+# root-owned paths baked into this root-owned script (or read from a
+# root-owned symlink); nothing user-writable decides what a browser is.
 
 # Chrome flags `35 run` may pass. Everything else (--user-data-dir,
 # --remote-debugging-*, --load-extension, --*-cmd-prefix, --proxy-server,
@@ -101,16 +102,109 @@ CHROME_ENV_BLOCK = (
 NETWORK_POLICY = {"ProxyMode": "direct",
                   "CAPlatformIntegrationEnabled": False,
                   "DnsOverHttpsMode": "off"}
-CHROME_APP_IDS = {"com.google.chrome", "google-chrome",
-                  "google-chrome-stable", "chrome"}
-
 # Without this feature Chrome 156 loads the portal key but never encrypts
 # with it: new cookies fall back to v10 ("peanuts", i.e. no protection).
+# Chromium-based browsers (Helium) share it.
 CHROME_FEATURE = "SecretPortalKeyProviderUseForEncryption"
-CHROME_PROFILE_ROOTS = (
-    Path.home() / ".config" / "google-chrome",
-    Path.home() / ".config" / "chromium",
-)
+
+
+class Browser:
+    """A browser mp35n may hand a key to.
+
+    install_dir() returns the root-owned folder holding the binary (or
+    None); binary and helpers are file names inside it. app_ids are what
+    the portal reports (lowercase); own_scope is the systemd scope the
+    browser moves its browser process into (the portal reads the app ID
+    from that name). `35 run` starts it in a scope_prefix*.scope.
+
+    Each browser gets its own key, derived from the vault secret, so a
+    browser that reads another's cookie DB cannot decrypt it. Chrome's key
+    is the vault secret itself: it predates the others, and changing it
+    would lose every v12 cookie it holds."""
+
+    def __init__(self, key, name, install_dir, binary, helpers, app_ids,
+                 own_scope, profile_roots, policy_dirs, raw_secret=False):
+        self.key, self.name = key, name
+        self._install_dir = install_dir
+        self._binary, self._helpers = binary, helpers
+        self.app_ids = app_ids
+        self.own_scope = own_scope
+        self.profile_roots = profile_roots
+        self.policy_dirs = policy_dirs
+        self.raw_secret = raw_secret
+        self.scope_prefix = f"mp35n-{key}-"
+
+    def install_dir(self):
+        return self._install_dir()
+
+    def binaries(self):
+        d = self.install_dir()
+        return (os.path.join(d, self._binary),) if d else ()
+
+    def helpers(self):
+        d = self.install_dir()
+        return tuple(os.path.join(d, h) for h in self._helpers) if d else ()
+
+    def find(self):
+        for c in self.binaries():
+            if os.path.isfile(c):
+                return c
+        return None
+
+    def secret_for(self, master):
+        """The 32-byte key this browser gets from the vault secret."""
+        if self.raw_secret:
+            return bytes(master)
+        return hmac.new(bytes(master), b"mp35n browser key v1\0" + self.key.encode(),
+                        hashlib.sha256).digest()
+
+
+# Helium installs into /opt/helium-<version>-x86_64_linux and the root-owned
+# symlink /usr/local/bin/helium points at the current one's helium-wrapper
+# (ansible: components/helium.yml). Following that link means only the
+# installed version is accepted, and an update needs no change here.
+HELIUM_LINK = "/usr/local/bin/helium"
+HELIUM_DIR_RE = re.compile(r"^/opt/helium-[0-9]+(\.[0-9]+)+-x86_64_linux$")
+
+
+def helium_install_dir():
+    try:
+        st = os.lstat(HELIUM_LINK)
+        target = os.readlink(HELIUM_LINK)
+    except OSError:
+        return None
+    if (not stat.S_ISLNK(st.st_mode) or st.st_uid != 0
+            or trusted_path(os.path.dirname(HELIUM_LINK)) is not None):
+        return None
+    d, name = os.path.split(target)
+    if name != "helium-wrapper" or not HELIUM_DIR_RE.match(d):
+        return None
+    return d if trusted_path(d) is None else None
+
+
+BROWSERS = {
+    "chrome": Browser(
+        "chrome", "Chrome", lambda: "/opt/google/chrome", "chrome",
+        ("chrome_crashpad_handler",),
+        {"com.google.chrome", "google-chrome", "google-chrome-stable", "chrome"},
+        "app-com.google.Chrome-{pid}.scope",
+        (Path.home() / ".config" / "google-chrome",
+         Path.home() / ".config" / "chromium"),
+        (Path("/etc/opt/chrome/policies/managed"),
+         Path("/etc/opt/chrome/policies/recommended")),
+        raw_secret=True),
+    "helium": Browser(
+        "helium", "Helium", helium_install_dir, "helium",
+        ("helium_crashpad_handler",),
+        # Helium identifies as plain Chromium; the portal only reports it
+        # when org.chromium.Chromium.desktop exists (install.sh adds one)
+        {"org.chromium.chromium"},
+        "app-org.chromium.Chromium-{pid}.scope",
+        (Path.home() / ".config" / "net.imput.helium",),
+        (Path("/etc/chromium/policies/managed"),
+         Path("/etc/chromium/policies/recommended"))),
+}
+CHROME = BROWSERS["chrome"]
 
 VAULT_AAD = b"mp35n-vault-v1"
 # 128 MiB per guess. A vault sealed with weaker parameters is resealed with
@@ -164,13 +258,6 @@ def write_private(path: Path, data: bytes):
             os.close(dfd)
     except OSError:
         pass
-
-
-def find_chrome():
-    for c in CHROME_BINARIES:
-        if os.path.isfile(c):
-            return c
-    return None
 
 
 def real_home():
@@ -277,9 +364,9 @@ def chrome_argv_problems(argv, exe):
             continue
         if a in ALLOWED_CHROME_FLAGS or a.startswith(ALLOWED_CHROME_FLAG_PREFIXES):
             continue
-        return f"Chrome flag {a!r} is not allowed"
+        return f"browser flag {a!r} is not allowed"
     if CHROME_OZONE not in argv[1:]:
-        return f"Chrome was started without {CHROME_OZONE} (X11 is refused)"
+        return f"the browser was started without {CHROME_OZONE} (X11 is refused)"
     return None
 
 
@@ -334,14 +421,31 @@ def describe_pid(pid):
             return f"{pid}:?"
 
 
-def verify_chrome_process(pid):
-    """None if pid is a clean, real Chrome browser process; else a reason.
-    Needs a daemon without a private user/mount namespace (see the unit)."""
+def proc_starttime(pid):
+    """Start time of pid in clock ticks since boot (field 22 of stat): with
+    the pid it names one process instance, never a later one reusing it."""
+    with open(f"/proc/{int(pid)}/stat") as f:
+        return int(f.read().rsplit(")", 1)[1].split()[19])
+
+
+def verify_browser_process(pid, browser, env_checked_start=None):
+    """None if pid is a clean, real browser process of `browser`; else a
+    reason. Needs a daemon without a private user/mount namespace (see the
+    unit).
+
+    env_checked_start: the start time of a process whose environment was
+    already checked (at authorize, right after `35 run` exec'd it with the
+    environment it built). Helium rewrites its process title over the
+    argv+environ memory once it runs, so /proc/<pid>/environ is gone by
+    the time the key is delivered. Skipping the second read gives nothing
+    away: only the process itself (or a tracer, refused above) can change
+    its environment after exec, code-loading variables act at exec, and
+    code loaded any other way still shows up in the maps check."""
     base = f"/proc/{int(pid)}"
     try:
         exe = os.readlink(f"{base}/exe")
-        if exe not in CHROME_BINARIES:
-            return f"exe {exe!r} is not Chrome"
+        if exe not in browser.binaries():
+            return f"exe {exe!r} is not {browser.name}"
         why = trusted_path(exe)
         if why:
             return why
@@ -359,14 +463,27 @@ def verify_chrome_process(pid):
         if any(u != str(os.getuid()) for u in st.get("Uid", ["?"])):
             return "Chrome uid mismatch"
         with open(f"{base}/cmdline", "rb") as f:
-            argv = [a.decode("utf-8", "surrogateescape")
-                    for a in f.read().split(b"\0")[:-1]]
+            raw_cmdline = f.read()
+        argv = [a.decode("utf-8", "surrogateescape")
+                for a in raw_cmdline.split(b"\0")[:-1]]
+        if not argv and raw_cmdline:
+            # A process that rewrote its title has no NUL terminator.
+            argv = [raw_cmdline.rstrip(b"\0").decode("utf-8", "surrogateescape")]
+        if len(argv) == 1 and argv[0].startswith(exe + " "):
+            # Helium rewrites its process title into one space-joined
+            # string once it runs (Chrome keeps the NULs). Check every
+            # word: a flag can't hide in a joined string, it starts a word
+            # like any other. A URL or path with spaces only splits into
+            # more non-flag words.
+            argv = argv[0].split(" ")
         why = chrome_argv_problems(argv, exe)
         if why:
             return why
         why = maps_problems(pid, allow_anon_exec=True)
         if why:
             return why
+        if env_checked_start is not None and proc_starttime(pid) == env_checked_start:
+            return None
         with open(f"{base}/environ", "rb") as f:
             env = {}
             for item in f.read().split(b"\0"):
@@ -440,13 +557,12 @@ def pipe_readers(fd):
 CG_ROOT = "/sys/fs/cgroup"
 BUSCTL = "/usr/bin/busctl"
 SYSTEMD_RUN = "/usr/bin/systemd-run"
-CHROME_SCOPE_PREFIX = "mp35n-chrome-"
-# Chrome moves its browser process into a scope of its own (the portal reads
-# the app ID from that name); its children stay in the mp35n-chrome scope.
-CHROME_OWN_SCOPE = "app-com.google.Chrome-{pid}.scope"
-# Chrome's crash reporter double-forks, so it is not Chrome's descendant.
-CHROME_HELPERS = ("/opt/google/chrome/chrome_crashpad_handler",)
-# Chrome starts two of them (the handler and one watching the handler).
+# A browser moves its browser process into a scope of its own
+# (Browser.own_scope; the portal reads the app ID from that name); its
+# children stay in the mp35n-<browser> scope `35 run` started it in.
+# Its crash reporter (Browser.helpers) double-forks, so it is not the
+# browser's descendant. It starts two of them (the handler and one
+# watching the handler).
 MAX_CHROME_HELPERS = 2
 BUS_UNITS = {"dbus-broker.service": ("/usr/bin/dbus-broker-launch",
                                       "/usr/bin/dbus-broker"),
@@ -628,8 +744,9 @@ class DeliveryFreeze:
     """Freeze every process of this uid except Chrome's scope, the portal
     frontend and the session bus; audit what is left running; thaw."""
 
-    def __init__(self, chrome_pid, portal_pid, launch_scope):
+    def __init__(self, browser, chrome_pid, portal_pid, launch_scope):
         self.uid = os.getuid()
+        self.browser = browser
         self.chrome_pid = chrome_pid
         self.launch_scope = launch_scope   # cgroup `35 run` started Chrome in
         self.portal_pid = portal_pid
@@ -646,16 +763,17 @@ class DeliveryFreeze:
     def _find_exempt(self):
         mgr = user_manager_cg()
         apps = f"{mgr}/app.slice"
-        own = f"{apps}/{CHROME_OWN_SCOPE.format(pid=self.chrome_pid)}"
+        b = self.browser
+        own = f"{apps}/{b.own_scope.format(pid=self.chrome_pid)}"
         launch = self.launch_scope
         if (not launch or launch.rsplit("/", 1)[0] != apps
-                or not launch.rsplit("/", 1)[-1].startswith(CHROME_SCOPE_PREFIX)
+                or not launch.rsplit("/", 1)[-1].startswith(b.scope_prefix)
                 or not launch.endswith(".scope")):
-            return (f"Chrome was not started in its own {CHROME_SCOPE_PREFIX}*"
+            return (f"{b.name} was not started in its own {b.scope_prefix}*"
                     f".scope (got {launch!r}); start it with '35 run'")
         chrome_cg = proc_cgroup(self.chrome_pid)
         if chrome_cg not in (launch, own):
-            return f"Chrome runs in {chrome_cg}, not {launch} or {own}"
+            return f"{b.name} runs in {chrome_cg}, not {launch} or {own}"
         portal_cg = proc_cgroup(self.portal_pid)
         if (not portal_cg.startswith(mgr + "/")
                 or not portal_cg.endswith("/" + PORTAL_UNIT)):
@@ -773,10 +891,10 @@ class DeliveryFreeze:
                 if kind == "chrome":
                     if is_descendant(pid, self.chrome_pid):
                         continue
-                    why = verify_helper_process(pid, CHROME_HELPERS)
+                    why = verify_helper_process(pid, self.browser.helpers())
                     if why:
-                        return (f"{describe_pid(pid)} sits in Chrome's scope "
-                                f"but is not Chrome's child ({why})")
+                        return (f"{describe_pid(pid)} sits in {self.browser.name}'s "
+                                f"scope but is not its child ({why})")
                     helpers.append(pid)
                     continue
                 if kind == "portal":
@@ -1005,13 +1123,20 @@ def chrome_args(args):
     return [CHROME_OZONE] + out
 
 
-def cookie_report():
-    """Count cookie encryption prefixes per profile.
-    v10 = public 'peanuts' key (unprotected), v11 = legacy keyring,
+def profile_roots(browser=None):
+    """Profile roots of one browser, or of every browser."""
+    if browser is not None:
+        return list(browser.profile_roots)
+    return [r for b in BROWSERS.values() for r in b.profile_roots]
+
+
+def cookie_report(browser=None):
+    """Count cookie encryption prefixes per profile (of one browser, or of
+    all). v10 = public 'peanuts' key (unprotected), v11 = legacy keyring,
     v12 = portal key from mp35n (protected)."""
     import sqlite3
     report = []
-    for root in CHROME_PROFILE_ROOTS:
+    for root in profile_roots(browser):
         if not root.is_dir():
             continue
         for db in sorted(root.glob("*/Cookies")):
@@ -1042,32 +1167,33 @@ def chrome_has_feature(chrome):
         return mm.find(CHROME_FEATURE.encode()) != -1
 
 
-def unprotected_cookies():
+def unprotected_cookies(browser=None):
     """[(profile db, {tag: count})] for every profile holding anything but
     v12 cookies (v10, v11, plain, or an unreadable DB)."""
     return [(db, {k: n for k, n in c.items() if k != "v12"})
-            for db, c in cookie_report() if any(k != "v12" for k in c)]
+            for db, c in cookie_report(browser) if any(k != "v12" for k in c)]
 
 
-def launch_guard(chrome):
-    """None if Chrome may be launched; else why not."""
+def launch_guard(browser, binary):
+    """None if the browser may be launched; else why not."""
+    name = browser.name
     try:
-        has = chrome_has_feature(chrome)
+        has = chrome_has_feature(binary)
     except OSError as e:
-        return f"cannot inspect {chrome}: {e}"
+        return f"cannot inspect {binary}: {e}"
     if not has:
-        return (f"this Chrome no longer contains {CHROME_FEATURE}, so it would "
-                "write unprotected v10 cookies. Chrome changed how the portal key "
-                "works; mp35n needs updating before Chrome is safe to start.")
-    bad = unprotected_cookies()
+        return (f"this {name} does not contain {CHROME_FEATURE}, so it would "
+                f"write unprotected v10 cookies. {name} changed how the portal "
+                f"key works; mp35n needs updating before {name} is safe to start.")
+    bad = unprotected_cookies(browser)
     if bad:
         found = "; ".join(f"{db}: " + ", ".join(f"{k} {n}" for k, n in sorted(c.items()))
                           for db, c in bad)
-        return (f"unprotected cookies found ({found}). Something made Chrome "
+        return (f"unprotected cookies found ({found}). Something made {name} "
                 "write cookies without the portal key. Find out why (35 status, "
-                "journalctl --user -b | grep mp35n), then run "
-                "'35 wipe-unprotected' and start Chrome again.")
-    bad = writable_allowed_extensions()
+                "journalctl -u mp35n -b), then run "
+                f"'35 wipe-unprotected {browser.key}' and start {name} again.")
+    bad = writable_allowed_extensions(browser)
     if bad:
         return ("these allowed unpacked extensions load from folders you can "
                 "write, so anything running as you can change their code and "
@@ -1137,14 +1263,14 @@ def tree_problems(path, notes=None):
     return None
 
 
-def writable_allowed_extensions():
+def writable_allowed_extensions(browser):
     """[(name, path, reason)] for unpacked extensions the managed policy
     lets run whose source folder is not root-owned through and through.
     Unpacked IDs come from the folder path, not its contents, so whoever can
     write the folder controls what that allowlisted ID runs."""
-    _, pol = chrome_policies()
+    _, pol = browser_policies(browser)
     out = []
-    for _prof, settings in profile_extension_settings():
+    for _prof, settings in profile_extension_settings(browser):
         for ext_id, s in sorted(settings.items()):
             if not isinstance(s, dict) or s.get("location") != 4:
                 continue
@@ -1160,16 +1286,21 @@ def writable_allowed_extensions():
 
 
 def cmd_wipe_v10(args):
-    """Delete every cookie Chrome stored without the portal key: v10 (public
-    'peanuts' key), v11 (legacy keyring key, which mp35n never serves) and
-    plain (unencrypted). `35 run` refuses to start Chrome while any exist;
-    affected sites will ask you to log in again and the new cookies are v12."""
+    """Delete every cookie a browser stored without the portal key: v10
+    (public 'peanuts' key), v11 (legacy keyring key, which mp35n never
+    serves) and plain (unencrypted). `35 run` refuses to start a browser
+    while its profile holds any; affected sites will ask you to log in
+    again and the new cookies are v12. `35 wipe-unprotected helium` limits
+    it to one browser; without a name, every browser."""
     import sqlite3
-    if chrome_running():
-        die("Chrome is running; quit it first (it holds the cookie DB and "
-            "would rewrite it)")
+    named = [a for a in args if a in BROWSERS]
+    browsers = [BROWSERS[k] for k in named] or list(BROWSERS.values())
+    for b in browsers:
+        if browser_running(b):
+            die(f"{b.name} is running; quit it first (it holds the cookie DB "
+                "and would rewrite it)")
     targets = []
-    for root in CHROME_PROFILE_ROOTS:
+    for root in [r for b in browsers for r in b.profile_roots]:
         if root.is_dir():
             targets += sorted(root.glob("*/Cookies"))
     total = 0
@@ -1216,18 +1347,16 @@ def cmd_wipe_v10(args):
     return 0
 
 
-CHROME_POLICY_DIRS = (Path("/etc/opt/chrome/policies/managed"),
-                      Path("/etc/opt/chrome/policies/recommended"))
 # Extension install locations Chrome ships itself (component / external
 # component); not interesting in a status listing.
 BUILTIN_EXT_LOCATIONS = {5, 10}
 
 
-def chrome_policies():
+def browser_policies(browser):
     """[(path, trust_problem_or_None, dict_or_error_str)] for every policy
-    file, plus the merged managed policy dict."""
+    file of the browser, plus the merged managed policy dict."""
     files, managed = [], {}
-    for d in CHROME_POLICY_DIRS:
+    for d in browser.policy_dirs:
         if not d.is_dir():
             continue
         for f in sorted(d.glob("*.json")):
@@ -1315,9 +1444,10 @@ def _manifest_name(ext_dir):
     return name or None
 
 
-def profile_extension_settings():
-    """Yield (profile_dir, {ext_id: settings}) for every Chrome profile."""
-    root = CHROME_PROFILE_ROOTS[0]
+def profile_extension_settings(browser):
+    """Yield (profile_dir, {ext_id: settings}) for every profile of the
+    browser."""
+    root = browser.profile_roots[0]
     if not root.is_dir():
         return
     for prefs in sorted(root.glob("*/Preferences")):
@@ -1332,11 +1462,11 @@ def profile_extension_settings():
         yield prof, settings
 
 
-def extension_report():
+def extension_report(browser):
     """[(profile, [(id, name, enabled, source)])] for user-visible
-    extensions in every Chrome profile."""
+    extensions in every profile of the browser."""
     out = []
-    for prof, settings in profile_extension_settings():
+    for prof, settings in profile_extension_settings(browser):
         exts = []
         for ext_id, s in sorted(settings.items()):
             loc = s.get("location")
@@ -1374,18 +1504,17 @@ def status_warn(text, color="red"):
     print(f"  {'':<11} {paint(text, color)}")
 
 
-def print_chrome_policy_status():
-    files, pol = chrome_policies()
+def print_policy_status(browser):
+    files, pol = browser_policies(browser)
     for f, trust, data in files:
         if trust or not isinstance(data, dict):
             status_row("policy", paint(f"{f}: {trust or data}", "red"))
 
-    print()
     locked = default_extensions_blocked(pol)
     status_row("extensions", paint("locked", "green") if locked
                else paint("not locked", "red"),
                None if locked else "any extension can be installed")
-    reports = extension_report()
+    reports = extension_report(browser)
     width = max((len(e[1]) for _, exts in reports for e in exts), default=0)
     for prof, exts in reports:
         if len(reports) > 1:
@@ -1408,10 +1537,10 @@ def print_chrome_policy_status():
             extra = "  ".join(x for x in (tag, where) if x)
             print(f"    {mark} {name:<{width}}" + (f"  {paint(extra, 'dim')}" if extra else ""))
 
-    print()
     ok = all(pol.get(k) == v for k, v in NETWORK_POLICY.items())
+    fix = "run `cobalt policy apply`"
     status_row("network", paint("locked", "green") if ok else paint("not locked", "red"),
-               None if ok else "run `cobalt policy apply`")
+               None if ok else fix)
     width = max(len(k) for k in NETWORK_POLICY)
     for k, v in NETWORK_POLICY.items():
         good = pol.get(k) == v
@@ -1564,17 +1693,25 @@ class Verifier:
         if os.environ.get("MP35N_DEBUG"):
             print(f"mp35n[verify]: {msg}", file=sys.stderr, flush=True)
 
-    def is_chrome(self, sender, log=None):
-        def no(reason):
-            self._debug(f"DENY sender={sender}: {reason}")
-            return False
+    def check_browser(self, sender, known=()):
+        """(pid, None) if sender is a verified browser process; else
+        (pid or None, reason). known: (browser key, pid, start) of processes
+        whose environment was checked at authorize (Helium overwrites its
+        own once it runs, see verify_browser_process)."""
         if not sender:
-            return no("no sender")
+            return None, "no sender"
         pid = self._pid_for_sender(sender)
         if pid is None or pid <= 1:
-            return no(f"no pid ({pid})")
-        why = verify_chrome_process(pid)
-        return True if why is None else no(why)
+            return None, f"no pid ({pid})"
+        whys = []
+        for key, b in BROWSERS.items():
+            start = next((st for k, p, st in known if k == key and p == pid), None)
+            why = verify_browser_process(pid, b, start)
+            if why is None:
+                return pid, None
+            whys.append(f"not {b.name}: {why}")
+        self._debug(f"DENY sender={sender} pid={pid}: {'; '.join(whys)}")
+        return pid, "; ".join(whys)
 
 
 # --------------------------------------------------------------------------
@@ -1587,15 +1724,17 @@ class State:
         self.denied = 0
         self.last_denied = None
         self.last_portal = None     # {app_id, at} after a portal delivery
+        self.delivered = {}         # browser key -> {pid, start} it last delivered to
         self.fail_count = 0
         self.fail_until = 0.0
         self.name_owned = False
         self.name_owner = None      # "pid:exe" of a squatter holding the name
         self.started = time.time()
         self.srv = None
-        # One launch authorization per unlock: {"token": str, "pid": int|None}.
-        # The token goes only to the client that typed the password; it
-        # binds that unlock to the one Chrome process `35 run` started.
+        # One launch authorization per unlock: {"token": str, "pid": int|None,
+        # "browser": key}. The token goes only to the client that typed the
+        # password; it binds that unlock to the one browser process `35 run`
+        # started.
         self.grant = None
         self.delivering = False     # a DeliveryFreeze is active
         self.verifier = None
@@ -1638,14 +1777,15 @@ class State:
             return (f"no Chrome launch authorized (start Chrome with '35 run'); "
                     f"requester [{who}]"), False
         pid = g["pid"]
+        b = BROWSERS[g["browser"]]
         if pid not in readers:
-            return f"request from [{who}], not from authorized Chrome pid {pid}", False
+            return f"request from [{who}], not from authorized {b.name} pid {pid}", False
         if readers != {pid}:
-            return (f"Chrome's pipe is ALSO open in [{who}]: another process "
+            return (f"{b.name}'s pipe is ALSO open in [{who}]: another process "
                     f"is trying to read the key"), True
-        why = verify_chrome_process(pid)
+        why = verify_browser_process(pid, b, g.get("start"))
         if why:
-            return f"authorized Chrome pid {pid} failed verification: {why}", True
+            return f"authorized {b.name} pid {pid} failed verification: {why}", True
         if hidden:
             print(f"{APP}: note: uninspectable same-uid processes: "
                   + ", ".join(describe_pid(p) for p in hidden), flush=True)
@@ -1665,8 +1805,10 @@ class State:
                 "last_denied": self.last_denied,
                 "last_portal": self.last_portal,
                 "uptime": int(time.time() - self.started),
-                "chrome_path": find_chrome(),
+                "browsers": {k: b.find() for k, b in BROWSERS.items()},
+                "delivered": self.delivered,
                 "authorized_pid": (self.grant or {}).get("pid"),
+                "authorized_browser": (self.grant or {}).get("browser"),
                 "vault": "ok" if VAULT_PATH.exists() else "missing",
                 "portal_problem": (self.verifier.portal_problems()
                                    if self.verifier else None),
@@ -1713,25 +1855,39 @@ class State:
                 pid = int(req.get("pid"))
             except (TypeError, ValueError):
                 return {"ok": False, "error": "bad pid"}
-            why = verify_chrome_process(pid)
+            b = BROWSERS.get(str(req.get("browser", "chrome")))
+            if b is None:
+                return {"ok": False, "error": f"unknown browser {req.get('browser')!r}"}
+            try:
+                start = proc_starttime(pid)
+            except OSError as e:
+                return {"ok": False, "error": f"cannot inspect pid {pid}: {e}"}
+            why = verify_browser_process(pid, b)  # full check, environment too
             if why:
                 return {"ok": False, "error": why}
+            try:
+                if proc_starttime(pid) != start:
+                    return {"ok": False, "error": f"pid {pid} was replaced"}
+            except OSError as e:
+                return {"ok": False, "error": f"cannot inspect pid {pid}: {e}"}
             scope = str(req.get("scope", ""))
             launch = f"{user_manager_cg()}/app.slice/{scope}"
             own = (f"{user_manager_cg()}/app.slice/"
-                   f"{CHROME_OWN_SCOPE.format(pid=pid)}")
-            if (not scope.startswith(CHROME_SCOPE_PREFIX)
+                   f"{b.own_scope.format(pid=pid)}")
+            if (not scope.startswith(b.scope_prefix)
                     or not scope.endswith(".scope") or "/" in scope):
                 return {"ok": False, "error": f"bad launch scope {scope!r}"}
             try:
                 cg = proc_cgroup(pid)
             except OSError as e:
-                return {"ok": False, "error": f"cannot read Chrome's cgroup: {e}"}
+                return {"ok": False, "error": f"cannot read {b.name}'s cgroup: {e}"}
             if cg not in (launch, own):
-                return {"ok": False, "error": f"Chrome runs in {cg}, not {launch}"}
+                return {"ok": False, "error": f"{b.name} runs in {cg}, not {launch}"}
             g["scope"] = launch
+            g["browser"] = b.key
+            g["start"] = start
             g["pid"] = pid
-            print(f"{APP}: authorized Chrome pid {pid} in {g['scope']}", flush=True)
+            print(f"{APP}: authorized {b.name} pid {pid} in {g['scope']}", flush=True)
             return {"ok": True}
         if cmd == "lock":
             self.wipe()
@@ -1748,11 +1904,23 @@ def build_dbus_objects(bus, state, verifier):
     import dbus.service
 
     def guard(sender, who):
-        if not verifier.is_chrome(sender):
+        # The browsers mp35n launched (authorized or delivered to) count as
+        # verified here too, so their startup probe of this old interface
+        # (Chromium checks for a keyring) is not reported as a refusal.
+        known = [(k, d.get("pid"), d.get("start")) for k, d in state.delivered.items()]
+        g = state.grant or {}
+        if g.get("pid"):
+            known.append((g.get("browser"), g["pid"], g.get("start")))
+        pid, why = verifier.check_browser(sender, known)
+        if why:
             state.denied += 1
-            state.last_denied = {"sender": str(sender), "at": time.time(), "where": who}
+            state.last_denied = {"sender": str(sender), "at": time.time(), "where": who,
+                                 "by": describe_pid(pid) if pid else str(sender),
+                                 "why": why}
+            print(f"{APP}: refused {who} on {SERVICE_NAME} from "
+                  f"{state.last_denied['by']}: {why}", flush=True)
             raise dbus.exceptions.DBusException(
-                "caller is not verified Chrome",
+                "caller is not a verified browser",
                 name="org.freedesktop.DBus.Error.AccessDenied")
 
     def deny_portal(msg):
@@ -1958,7 +2126,7 @@ def build_dbus_objects(bus, state, verifier):
                     state.wipe()  # Chrome itself was refused: lock
                 reply(*portal_result(2))
 
-            if app.lower() not in CHROME_APP_IDS:
+            if not any(app.lower() in b.app_ids for b in BROWSERS.values()):
                 print(f"{APP}: portal deny app_id={app!r}", flush=True)
                 state.denied += 1
                 state.last_denied = {"sender": "portal", "at": time.time(),
@@ -1978,12 +2146,20 @@ def build_dbus_objects(bus, state, verifier):
             g = state.grant
             if not g or not g.get("pid"):
                 os.close(raw)
-                return refuse("no Chrome launch authorized "
-                              "(start Chrome with '35 run')", False)
+                return refuse("no browser launch authorized "
+                              "(start it with '35 run')", False)
+            browser = BROWSERS[g["browser"]]
+            if app.lower() not in browser.app_ids:
+                # The authorized browser reports other IDs; this request is
+                # from something else (the pipe check would refuse it too).
+                os.close(raw)
+                return refuse(f"app_id {app!r} is not {browser.name}, which "
+                              "is the browser authorized", False)
 
             # Freeze everything else of ours before the key exists anywhere
             # outside this process.
-            freezer = DeliveryFreeze(g["pid"], verifier._pid_for_sender(sender),
+            freezer = DeliveryFreeze(browser, g["pid"],
+                                     verifier._pid_for_sender(sender),
                                      g.get("scope"))
             import threading
             watchdog = threading.Timer(WATCHDOG, freezer.thaw)
@@ -2017,7 +2193,7 @@ def build_dbus_objects(bus, state, verifier):
             pid = g["pid"]
             frozen_ms = freezer.elapsed_ms()
             try:
-                secret = bytes(state.secret)
+                secret = browser.secret_for(state.secret)
                 off = 0
                 while off < len(secret):
                     n = os.write(raw, secret[off:])
@@ -2065,22 +2241,24 @@ def build_dbus_objects(bus, state, verifier):
                 finish()
                 warning = None
                 if intruder["who"]:
-                    warning = (f"Chrome's key pipe was also open in "
+                    warning = (f"{browser.name}'s key pipe was also open in "
                                f"[{intruder['who']}] during the delivery; treat "
                                "the key as stolen")
                 elif left:
-                    warning = (f"Chrome did not read the key within "
+                    warning = (f"{browser.name} did not read the key within "
                                f"{DRAIN_TIMEOUT:.0f}s; it was still in the pipe "
                                "when everything was thawed")
                 elif late:
                     warning = f"process appeared during delivery: {late}"
                 state.last_portal = {"app_id": app, "pid": pid, "at": time.time(),
+                                     "browser": browser.key,
                                      "frozen_ms": total, "warning": warning}
+                state.delivered[browser.key] = {"pid": pid, "start": g.get("start")}
                 if warning:
                     print(f"{APP}: WARNING {warning}", flush=True)
                     notify(f"mp35n: {warning}. Consider '35 init --force'.",
                            critical=True)
-                print(f"{APP}: portal secret delivered to verified Chrome pid "
+                print(f"{APP}: portal secret delivered to verified {browser.name} pid "
                       f"{pid} (app_id={app!r}); everything else frozen for "
                       f"{total} ms (audit took {frozen_ms} ms); vault locked",
                       flush=True)
@@ -2379,50 +2557,61 @@ def cmd_status(args):
         status_row("bus name", paint(f"held by {r.get('name_owner') or 'nobody'}", "red"))
         status_warn("unlock refused; do not start Chrome until this is resolved")
 
-    chrome = r.get("chrome_path")
-    trust = trusted_path(chrome) if chrome else "not installed"
-    status_row("chrome", paint(chrome, "green") if chrome and not trust
-               else paint(chrome or "not installed", "red"),
-               "root-owned" if not trust else trust)
     if r.get("authorized_pid"):
-        status_row("authorized", f"pid {r['authorized_pid']}")
+        status_row("authorized", f"{r.get('authorized_browser') or 'browser'} "
+                   f"pid {r['authorized_pid']}")
     if r.get("last_portal"):
         lp = r["last_portal"]
         when = time.strftime("%H:%M:%S", time.localtime(lp.get("at", 0)))
         note = when + (f", others frozen {lp['frozen_ms']} ms"
                        if lp.get("frozen_ms") is not None else "")
-        status_row("delivered", f"pid {lp.get('pid')}", note)
+        status_row("delivered", f"{lp.get('browser', 'chrome')} pid {lp.get('pid')}", note)
         if lp.get("warning"):
             status_warn(f"{lp['warning']}; rekey with '35 init --force' if unsure")
     if r.get("denied"):
         ld = r.get("last_denied") or {}
+        when = time.strftime("%H:%M:%S", time.localtime(ld.get("at", 0)))
+        by = f" by {ld['by']}" if ld.get("by") else ""
         status_row("denied", paint(f"{r['denied']} request(s)", "yellow"),
-                   f"last: {ld.get('where')}")
+                   f"last {when}: {ld.get('where')}{by}")
+        if ld.get("why"):
+            status_warn(ld["why"], "dim")
+        status_warn("details: journalctl -u mp35n -b | grep refused", "dim")
 
-    for db, counts in cookie_report():
-        parts = Path(db).parts
-        prof = parts[-2] if parts[-3] == "google-chrome" else f"{parts[-3]}/{parts[-2]}"
-        tags = []
-        for k, n in sorted(counts.items()):
-            color = "green" if k == "v12" else "red" if k in ("v10", "plain", "error") else "yellow"
-            tags.append(paint(f"{k} {n}", color))
-        status_row("cookies", "  ".join(tags) or paint("empty", "dim"), prof)
-        if any(k != "v12" for k in counts):
-            status_warn("non-v12 cookies are not protected by mp35n and '35 run' "
-                        "refuses to start Chrome; quit Chrome, run "
-                        "'35 wipe-unprotected', then log in again via '35 run'")
-
-    chrome = find_chrome()
-    if chrome:
-        try:
-            ok, note = chrome_has_feature(chrome), None
-        except OSError as e:
-            ok, note = False, f"cannot inspect: {e}"
-        status_row("feature", paint(CHROME_FEATURE, "green" if ok else "red"),
-                   "present in Chrome" if ok else note or
-                   "MISSING: Chrome would write v10; '35 run' refuses")
-
-    print_chrome_policy_status()
+    paths = r.get("browsers") or {}
+    for key, b in BROWSERS.items():
+        binary = paths.get(key)
+        if not binary and not any(root.is_dir() for root in b.profile_roots):
+            continue  # not installed, never used
+        print()
+        trust = trusted_path(binary) if binary else "not installed"
+        status_row(key, paint(binary, "green") if binary and not trust
+                   else paint(binary or "not installed", "red"),
+                   "root-owned" if not trust else trust)
+        for db, counts in cookie_report(b):
+            parts = Path(db).parts
+            prof = (parts[-2] if parts[-3] == b.profile_roots[0].name
+                    else f"{parts[-3]}/{parts[-2]}")
+            tags = []
+            for k, n in sorted(counts.items()):
+                color = ("green" if k == "v12"
+                         else "red" if k in ("v10", "plain", "error") else "yellow")
+                tags.append(paint(f"{k} {n}", color))
+            status_row("cookies", "  ".join(tags) or paint("empty", "dim"), prof)
+            if any(k != "v12" for k in counts):
+                status_warn(f"non-v12 cookies are not protected by mp35n and '35 run' "
+                            f"refuses to start {b.name}; quit it, run "
+                            f"'35 wipe-unprotected {key}', then log in again via "
+                            f"'35 run{'' if key == 'chrome' else ' ' + key}'")
+        if binary:
+            try:
+                ok, note = chrome_has_feature(binary), None
+            except OSError as e:
+                ok, note = False, f"cannot inspect: {e}"
+            status_row("feature", paint(CHROME_FEATURE, "green" if ok else "red"),
+                       f"present in {b.name}" if ok else note or
+                       f"MISSING: {b.name} would write v10; '35 run' refuses")
+        print_policy_status(b)
     return 0 if not r["locked"] else 1
 
 
@@ -2940,37 +3129,47 @@ def cmd_lock(args):
     return 0
 
 
-def chrome_running():
-    """PID of the Chrome browser that owns the default profile, if alive."""
-    for root in CHROME_PROFILE_ROOTS[:1]:
-        try:
-            target = os.readlink(root / "SingletonLock")  # "<host>-<pid>"
-            pid = int(target.rsplit("-", 1)[1])
-            if os.readlink(f"/proc/{pid}/exe") in CHROME_BINARIES:
-                return pid
-        except (OSError, ValueError, IndexError):
-            pass
+def browser_running(browser):
+    """PID of the browser process that owns its default profile, if alive.
+    Any exe of this browser counts, also a deleted one (an update replaced
+    it while it ran): it still holds the profile."""
+    root = browser.profile_roots[0]
+    try:
+        target = os.readlink(root / "SingletonLock")  # "<host>-<pid>"
+        pid = int(target.rsplit("-", 1)[1])
+        exe = os.readlink(f"/proc/{pid}/exe")
+    except (OSError, ValueError, IndexError):
+        return None
+    exe = exe[:-len(" (deleted)")] if exe.endswith(" (deleted)") else exe
+    if exe in browser.binaries() or os.path.basename(exe) == browser._binary:
+        return pid
     return None
 
 
 def cmd_run(args):
-    """Unlock, launch Chrome with a clean argv/env, authorize exactly that
-    process, wait for the key delivery (the daemon locks itself after it),
-    then make sure the vault is locked. Works from a terminal or a .desktop
-    entry."""
-    chrome = find_chrome()
+    """Unlock, launch the browser with a clean argv/env, authorize exactly
+    that process, wait for the key delivery (the daemon locks itself after
+    it), then make sure the vault is locked. Works from a terminal or a
+    .desktop entry. `35 run [url...]` is Chrome; `35 run helium [url...]`
+    is Helium."""
+    b = CHROME
+    if args and args[0] in BROWSERS:
+        b, args = BROWSERS[args[0]], args[1:]
+    name, lname = b.name, b.key
+    chrome = b.find()
     if not chrome:
-        die("no Chrome binary found at " + ", ".join(CHROME_BINARIES))
+        die(f"no {name} binary found"
+            + (" at " + ", ".join(b.binaries()) if b.binaries() else ""))
     why = trusted_path(chrome)
     if why:
-        die(f"refusing to launch Chrome: {why}")
+        die(f"refusing to launch {name}: {why}")
     argv = [chrome] + chrome_args(args)
     why = chrome_argv_problems(argv, chrome)
     if why:
-        die(f"{why}; not starting chrome")
+        die(f"{why}; not starting {lname}")
     env, removed = chrome_env(os.environ)
     if removed:
-        print(f"{APP}: removed from Chrome's environment: " + ", ".join(sorted(removed)),
+        print(f"{APP}: removed from {name}'s environment: " + ", ".join(sorted(removed)),
               file=sys.stderr, flush=True)
 
     if not VAULT_PATH.exists():
@@ -2982,35 +3181,37 @@ def cmd_run(args):
         if sealed:
             die(f"{VAULT_PATH} is missing but {sealed} v12 cookie(s) exist. "
                 "Restore the vault, or run '35 init' to start over (those "
-                "cookies are lost). Not starting Chrome.")
+                f"cookies are lost). Not starting {name}.")
         os.execve(chrome, argv, env)
 
-    running = chrome_running()
+    running = browser_running(b)
     if running:
         # The running browser already has its key; this process only hands
         # the URL/window request to it and exits. No unlock needed, but only
-        # if it is the very Chrome mp35n delivered to: SingletonLock is a
-        # file anything running as you can rewrite, and a Chrome started
+        # if it is the very process mp35n delivered to: SingletonLock is a
+        # file anything running as you can rewrite, and a browser started
         # some other way has no key and writes v10.
         st = daemon_call({"cmd": "status"}) or {}
-        delivered = (st.get("last_portal") or {}).get("pid")
+        last = (st.get("delivered") or {}).get(b.key) or {}
+        delivered = last.get("pid")
         if delivered != running:
-            die(f"Chrome pid {running} is running but mp35n did not deliver "
+            die(f"{name} pid {running} is running but mp35n did not deliver "
                 f"its key{'' if not delivered else f' (it delivered to pid {delivered})'}. "
-                "Quit Chrome and start it again with '35 run'.")
-        why = verify_chrome_process(running)
+                f"Quit {name} and start it again with '35 run"
+                f"{'' if b is CHROME else ' ' + b.key}'.")
+        why = verify_browser_process(running, b, last.get("start"))
         if why:
-            die(f"running Chrome pid {running} failed verification: {why}")
+            die(f"running {name} pid {running} failed verification: {why}")
         os.execve(chrome, argv, env)
 
-    why = launch_guard(chrome)
+    why = launch_guard(b, chrome)
     if why:
-        die(f"not starting Chrome: {why}")
+        die(f"not starting {name}: {why}")
 
     require_daemon()
     st = daemon_call({"cmd": "status"}) or {}
     if not st.get("name_owned"):
-        die(name_squat_message(st.get("name_owner")) + " Not starting chrome.")
+        die(name_squat_message(st.get("name_owner")) + f" Not starting {lname}.")
     # Always start from a fresh unlock: the launch token is only returned
     # to the client that supplied the password.
     daemon_call({"cmd": "lock"})
@@ -3030,23 +3231,23 @@ def cmd_run(args):
         daemon_call({"cmd": "lock"})
         return 1
     if not ok or not token.get("t"):
-        die(f"{why or 'unlock failed'}; not starting chrome")
+        die(f"{why or 'unlock failed'}; not starting {lname}")
 
     started = time.time()
-    # Chrome gets its own scope: during the key delivery the daemon freezes
-    # every other cgroup of yours, so nothing else can open the pipe.
+    # The browser gets its own scope: during the key delivery the daemon
+    # freezes every other cgroup of yours, so nothing else can open the pipe.
     why = trusted_path(SYSTEMD_RUN)
     if why:
         daemon_call({"cmd": "lock"})
         die(f"refusing to use {SYSTEMD_RUN}: {why}")
-    scope = f"{CHROME_SCOPE_PREFIX}{os.urandom(8).hex()}.scope"
+    scope = f"{b.scope_prefix}{os.urandom(8).hex()}.scope"
     proc = subprocess.Popen(
         [SYSTEMD_RUN, "--user", "--scope", "--quiet", "--collect",
          "--slice=app.slice", f"--unit={scope}", "--"] + argv,
         env=env, close_fds=True,
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL, start_new_session=True)
-    # systemd-run creates the scope, then execs Chrome in the same pid.
+    # systemd-run creates the scope, then execs the browser in the same pid.
     exec_deadline = time.time() + 10
     while True:
         try:
@@ -3057,15 +3258,15 @@ def cmd_run(args):
         if proc.poll() is not None or time.time() > exec_deadline:
             proc.kill()
             daemon_call({"cmd": "lock"})
-            die("systemd-run could not start Chrome in its own scope; vault locked")
+            die(f"systemd-run could not start {name} in its own scope; vault locked")
         time.sleep(0.01)
     ar = daemon_call({"cmd": "authorize", "token": token["t"], "pid": proc.pid,
-                      "scope": scope})
+                      "scope": scope, "browser": b.key})
     if not ar or not ar.get("ok"):
         # Kill it before it asks for the key and falls back to v10.
         proc.kill()
         daemon_call({"cmd": "lock"})
-        die(f"Chrome failed verification: {(ar or {}).get('error', 'daemon gone')}; "
+        die(f"{name} failed verification: {(ar or {}).get('error', 'daemon gone')}; "
             "stopped it, vault locked")
 
     delivered = False
@@ -3088,7 +3289,7 @@ def cmd_run(args):
                 # Someone else asked during our window. They got nothing;
                 # keep waiting for Chrome, but tell the user.
                 seen_foreign = ld
-                notify(f"BLOCKED a key request that was not Chrome: {ld.get('where')}",
+                notify(f"BLOCKED a key request that was not {name}: {ld.get('where')}",
                        critical=True)
         if proc.poll() is not None:
             break  # existing instance took over, or a --version-style call
@@ -3096,19 +3297,19 @@ def cmd_run(args):
 
     if delivered:
         daemon_call({"cmd": "lock"})
-        print(f"{APP}: key delivered to verified Chrome; vault locked again",
+        print(f"{APP}: key delivered to verified {name}; vault locked again",
               file=sys.stderr, flush=True)
     elif refused:
         # Kill it, like the failed-verification path: left running keyless,
         # Chrome cannot read any v12 cookie and every site logs you out.
         proc.kill()
         daemon_call({"cmd": "lock"})
-        alert(f"PORTAL REFUSED ({refused}). Stopped Chrome before it touched "
+        alert(f"PORTAL REFUSED ({refused}). Stopped {name} before it touched "
               "your cookies; fix that and run it again.")
     elif proc.poll() is not None:
         daemon_call({"cmd": "lock"})  # exited without asking for the key
     else:
-        # Chrome is up but mp35n never delivered. Either it is stuck, or its
+        # The browser is up but mp35n never delivered. Either it is stuck, or its
         # key request was answered by something else (another portal
         # backend, a fake portal) with a key that something else knows. Either
         # way it must not keep running and write cookies.
@@ -3117,10 +3318,13 @@ def cmd_run(args):
                         scope], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                        stderr=subprocess.DEVNULL, timeout=5, check=False)
         daemon_call({"cmd": "lock"})
-        alert("Chrome started but mp35n never delivered its key, so it was "
-              "stopped and the vault locked. If Chrome got a key anyway, "
+        alert(f"{name} started but mp35n never delivered its key, so it was "
+              f"stopped and the vault locked. If {name} got a key anyway, "
               "something else answered its portal request: check "
-              "'35 status' and ~/.config/xdg-desktop-portal/portals.conf.")
+              "'35 status' and ~/.config/xdg-desktop-portal/portals.conf."
+              + ("" if b is CHROME else
+                 " An empty app_id in 'journalctl -u mp35n' means the portal "
+                 "found no org.chromium.Chromium.desktop (./install.sh adds it)."))
         return 1
     return 0
 
@@ -3143,18 +3347,19 @@ def cmd_init(args):
 
 
 HELP = """\
-{b}{prog}{r} \u2014 Chrome's cookie key behind a master password
+{b}{prog}{r} \u2014 Chrome's and Helium's cookie keys behind a master password
 
 {b}usage{r}  {prog} [command]
 
   status                 show state (default)
   run [url...]           unlock, start Chrome, hand it the key, lock
+  run helium [url...]    the same for Helium (its own key)
   lock                   forget the key now
   unlock                 unlock without starting Chrome (testing)
   init [--force]         create a new vault
-  wipe-unprotected [--yes]
+  wipe-unprotected [chrome|helium] [--yes]
                          delete v10/v11/plain cookies (run refuses while any
-                         exist); Chrome must be closed. alias: wipe-v10
+                         exist); that browser must be closed. alias: wipe-v10
 
   help, -h               show this
 """

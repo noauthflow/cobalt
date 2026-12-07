@@ -42,8 +42,31 @@ portal descriptor.
                         (the only launch path that gets the key; also what
                         the .desktop entry points at). If mp35n never
                         delivers, Chrome is killed: something else answered.
-    35 wipe-unprotected delete v10/v11/plain cookies
+    35 run helium ARGS  the same for Helium
+    35 wipe-unprotected [chrome|helium]
+                        delete v10/v11/plain cookies
     35 unlock           unlock without authorizing anything (testing only)
+
+## helium
+
+Helium (Chromium 158 based, installed by ansible into
+`/opt/helium-<version>-x86_64_linux`) gets the same treatment through
+`35 run helium`: same freeze, pipe, portal, argv/env, maps and v10 checks.
+Differences:
+
+- **Binary:** whatever the root-owned `/usr/local/bin/helium` symlink points
+  at, and only if its folder matches `/opt/helium-<version>-x86_64_linux`
+  and is root-owned. An update moves the link; nothing here changes.
+- **Own key:** Helium gets `HMAC-SHA256(vault secret, "mp35n browser key
+  v1\0helium")`, not the vault secret, so neither browser can decrypt the
+  other's cookies. Chrome keeps the raw secret (its v12 cookies stay valid).
+- **App ID:** Helium reports itself as `org.chromium.Chromium`. The portal
+  only passes that on when `org.chromium.Chromium.desktop` exists;
+  `install.sh` writes a hidden one (and a `helium.desktop` override), both
+  pointing at `35 run helium`.
+- **Profile / policy:** `~/.config/net.imput.helium`,
+  `/etc/chromium/policies` (shared with Chromium); `cobalt policy apply`
+  writes it when `BROWSERS=` includes helium.
 
 Only a Chrome started by `35 run` receives the key. Any other launch
 (`google-chrome`, Chrome's own restart) is refused, falls back to `v10`,
