@@ -9,7 +9,7 @@
  * Refuses to run if kanata is running, because kanata could grab the test
  * devices and type into the session.
  *
- * usage: test ./keymapd-test SOCKET_PATH
+ * usage: build/test-harness build/keymapd tests/test.conf SOCKET_PATH
  */
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -36,7 +36,7 @@ struct kv { int code, val; };
 
 static int src = -1, out = -1, fails;
 static pid_t kpid;
-static const char *sockpath;
+static const char *sockpath, *confpath;
 
 static void die(const char *m)
 {
@@ -199,11 +199,12 @@ static void app(const char *id, const char *expect)
 
 int main(int argc, char **argv)
 {
-	if (argc != 3) {
-		fprintf(stderr, "usage: %s KEYMAPD SOCKET\n", argv[0]);
+	if (argc != 4) {
+		fprintf(stderr, "usage: %s KEYMAPD CONFIG SOCKET\n", argv[0]);
 		return 2;
 	}
-	sockpath = argv[2];
+	confpath = argv[2];
+	sockpath = argv[3];
 	if (kanata_running()) {
 		fprintf(stderr, "kanata is running; stop it first (systemctl --user stop kanata)\n");
 		return 2;
@@ -217,7 +218,7 @@ int main(int argc, char **argv)
 
 	kpid = fork();
 	if (kpid == 0) {
-		execl(argv[1], argv[1], "-n", "keymapd-test-out", "-s", sockpath, "-u", uid, srcpath, (char *)NULL);
+		execl(argv[1], argv[1], "-c", confpath, "-n", "keymapd-test-out", "-s", sockpath, "-u", uid, srcpath, (char *)NULL);
 		_exit(127);
 	}
 

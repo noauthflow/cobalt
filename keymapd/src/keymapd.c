@@ -1,9 +1,14 @@
 /*
  * keymapd - a small evdev key remapper with per-app keymaps.
  *
- * It grabs the keyboards named on the command line, so their events
- * reach only this program. It rewrites keys using the rules in config.h
- * and sends everything back out through one uinput virtual keyboard.
+ * It grabs the keyboards named in its config file (and on the command
+ * line), so their events reach only this program. It rewrites keys using
+ * the rules in that file and sends everything back out through one uinput
+ * virtual keyboard. See keymapd.conf for the format.
+ *
+ * Config file: -c PATH, else $XDG_CONFIG_HOME/keymapd/keymapd.conf
+ * (~/.config/keymapd/keymapd.conf), else keymapd/keymapd.conf in each of
+ * $XDG_CONFIG_DIRS (/etc/xdg). `keymapd -t` checks the config and exits.
  *
  * A watcher in your session sends the focused app's id over a Unix socket.
  * Anyone may connect, but the kernel reports each peer's UID (SO_PEERCRED),
@@ -15,13 +20,16 @@
  * The keyboards are released and the program exits.
  */
 #define _GNU_SOURCE
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <time.h>
 #include <unistd.h>
 #include <sys/ioctl.h>
@@ -37,17 +45,24 @@
 #define SHIFT 4u
 #define META  8u
 
-struct rule   { unsigned mods; int key; unsigned out_mods; int out_key; };
-struct keymap { const char *name; const char *const *apps; const struct rule *rules; };
-
-#ifndef CONFIG_H
-#define CONFIG_H "config.h"
-#endif
-#include CONFIG_H
-
 #define MAXDEV   16
+#define MAXMAPS  32             /* keymaps, base included */
+#define MAXRULES 128            /* rules per keymap */
+#define MAXAPPS  16             /* app ids per keymap */
 #define NKEYS    (KEY_MAX + 1)
-#define NKEYMAPS (sizeof keymaps / sizeof keymaps[0])
+
+/* out_key 0 means "pass the key through unchanged". */
+struct rule   { unsigned mods; int key; unsigned out_mods; int out_key; };
+/* rules[] ends at the first rule with key 0; apps[] ends at NULL. */
+struct keymap { char *name; char *apps[MAXAPPS + 1]; struct rule rules[MAXRULES + 1]; int napps, nrules; };
+
+static struct keymap keymaps[MAXMAPS] = { { .name = "base" } };
+static size_t nkeymaps = 1;     /* keymaps[0] is base, used for every app */
+
+/* Generated from <linux/input-event-codes.h> by the Makefile: { "LEFT", KEY_LEFT }, ... */
+static const struct { const char *name; int code; } keynames[] = {
+#include "keynames.h"
+};
 
 /* Left variant first in each pair: it is the one pressed for out_mods. */
 static const struct { int key; unsigned cls; } mods[] = {
@@ -150,7 +165,7 @@ static const struct rule *lookup(int code, unsigned held)
 {
 	size_t maps[2] = { cur, 0 };
 	for (int i = 0; i < (cur ? 2 : 1); i++)
-		for (const struct rule *r = keymaps[maps[i]].rules; r && r->key; r++)
+		for (const struct rule *r = keymaps[maps[i]].rules; r->key; r++)
 			if (r->key == code && (held & r->mods) == r->mods)
 				return r;
 	return NULL;
@@ -206,6 +221,205 @@ static void key(struct dev *d, int code, int value)
 			emit(code, 0);
 		}
 	}
+}
+
+/* ---- Config file ---- */
+
+static const char *cfg_path;
+static int cfg_line;
+
+static void cfg_err(const char *fmt, ...)
+{
+	va_list ap;
+	fprintf(stderr, "keymapd: %s:%d: ", cfg_path, cfg_line);
+	va_start(ap, fmt);
+	vfprintf(stderr, fmt, ap);
+	va_end(ap);
+	fputc('\n', stderr);
+	exit(2);                /* the service won't restart on 2: fix the file first */
+}
+
+static char *xstrdup(const char *s)
+{
+	char *d = strdup(s);
+	if (!d)
+		die("strdup");
+	return d;
+}
+
+static char *trim(char *s)
+{
+	while (isspace((unsigned char)*s))
+		s++;
+	char *e = s + strlen(s);
+	while (e > s && isspace((unsigned char)e[-1]))
+		*--e = 0;
+	return s;
+}
+
+static unsigned mod_bit(const char *s)
+{
+	if (!strcasecmp(s, "ctrl") || !strcasecmp(s, "control"))
+		return CTRL;
+	if (!strcasecmp(s, "alt"))
+		return ALT;
+	if (!strcasecmp(s, "shift"))
+		return SHIFT;
+	if (!strcasecmp(s, "meta") || !strcasecmp(s, "super") || !strcasecmp(s, "win"))
+		return META;
+	return 0;
+}
+
+static int key_code(const char *s)
+{
+	if (!strncasecmp(s, "KEY_", 4))
+		s += 4;
+	for (size_t i = 0; i < sizeof keynames / sizeof *keynames; i++)
+		if (!strcasecmp(keynames[i].name, s))
+			return keynames[i].code;
+	return 0;
+}
+
+/* "ctrl+alt+h": modifiers first, then exactly one key. */
+static void parse_combo(char *s, unsigned *mods, int *key)
+{
+	char *save, *tok;
+	*mods = 0;
+	*key = 0;
+	for (tok = strtok_r(s, "+", &save); tok; tok = strtok_r(NULL, "+", &save)) {
+		tok = trim(tok);
+		if (*key)
+			cfg_err("\"%s\" comes after the key; the key must be last", tok);
+		unsigned m = mod_bit(tok);
+		if (m) {
+			*mods |= m;
+			continue;
+		}
+		*key = key_code(tok);
+		if (!*key)
+			cfg_err("unknown key \"%s\" (names are from linux/input-event-codes.h, without KEY_)", tok);
+		if (is_mod(*key) || *key >= NKEYS)
+			cfg_err("\"%s\" can't be used as a key here; write modifiers as ctrl, alt, shift or meta", tok);
+	}
+	if (!*key)
+		cfg_err("missing key (a combo is like ctrl+alt+h)");
+}
+
+static void add_device(const char *path)
+{
+	if (ndevs == MAXDEV) {
+		fprintf(stderr, "keymapd: too many devices (max %d)\n", MAXDEV);
+		exit(2);
+	}
+	devs[ndevs++] = (struct dev){ .path = xstrdup(path), .fd = -1 };
+}
+
+static void load_config(const char *path)
+{
+	FILE *f = fopen(path, "r");
+	if (!f) {
+		fprintf(stderr, "keymapd: %s: %s\n", path, strerror(errno));
+		exit(2);
+	}
+	cfg_path = path;
+	struct keymap *km = &keymaps[0];
+	char buf[1024];
+
+	while (fgets(buf, sizeof buf, f)) {
+		cfg_line++;
+		if (!strchr(buf, '\n') && !feof(f))
+			cfg_err("line too long");
+		buf[strcspn(buf, "#\n")] = 0;
+		char *s = trim(buf);
+		if (!*s)
+			continue;
+
+		if (*s == '[') {
+			char *e = strchr(s, ']');
+			if (!e || *trim(e + 1))
+				cfg_err("a section header looks like [name]");
+			*e = 0;
+			s = trim(s + 1);
+			if (!*s)
+				cfg_err("empty section name");
+			km = NULL;
+			for (size_t i = 0; i < nkeymaps; i++)
+				if (!strcmp(keymaps[i].name, s))
+					km = &keymaps[i];
+			if (!km) {
+				if (nkeymaps == MAXMAPS)
+					cfg_err("too many keymaps (max %d)", MAXMAPS);
+				km = &keymaps[nkeymaps++];
+				km->name = xstrdup(s);
+			}
+			continue;
+		}
+
+		char *eq = strchr(s, '=');
+		if (!eq)
+			cfg_err("expected \"name = value\"");
+		*eq = 0;
+		char *k = trim(s), *v = trim(eq + 1);
+		if (!*k || !*v)
+			cfg_err("expected \"name = value\"");
+
+		if (!strcmp(k, "device")) {
+			add_device(v);
+		} else if (!strcmp(k, "apps")) {
+			if (km == &keymaps[0])
+				cfg_err("[base] is used for every app; put apps = in another section");
+			char *save, *a;
+			for (a = strtok_r(v, " \t,", &save); a; a = strtok_r(NULL, " \t,", &save)) {
+				if (km->napps == MAXAPPS)
+					cfg_err("too many apps in [%s] (max %d)", km->name, MAXAPPS);
+				km->apps[km->napps++] = xstrdup(a);
+			}
+		} else {
+			struct rule r = { 0 };
+			parse_combo(k, &r.mods, &r.key);
+			if (strcasecmp(v, "pass"))
+				parse_combo(v, &r.out_mods, &r.out_key);
+			if (km->nrules == MAXRULES)
+				cfg_err("too many rules in [%s] (max %d)", km->name, MAXRULES);
+			km->rules[km->nrules++] = r;
+		}
+	}
+	fclose(f);
+
+	for (size_t i = 1; i < nkeymaps; i++)
+		if (!keymaps[i].napps)
+			fprintf(stderr, "keymapd: %s: warning: [%s] has no apps = line, so it is never used\n",
+			        path, keymaps[i].name);
+}
+
+/* $XDG_CONFIG_HOME (or ~/.config), then each of $XDG_CONFIG_DIRS (or /etc/xdg). */
+static const char *find_config(void)
+{
+	static char buf[4096];
+	const char *x = getenv("XDG_CONFIG_HOME"), *h = getenv("HOME");
+	if (x && *x == '/')
+		snprintf(buf, sizeof buf, "%s/keymapd/keymapd.conf", x);
+	else if (h && *h == '/')
+		snprintf(buf, sizeof buf, "%s/.config/keymapd/keymapd.conf", h);
+	else
+		buf[0] = 0;
+	if (buf[0] && !access(buf, R_OK))
+		return buf;
+
+	const char *dirs = getenv("XDG_CONFIG_DIRS");
+	if (!dirs || !*dirs)
+		dirs = "/etc/xdg";
+	while (*dirs) {
+		size_t n = strcspn(dirs, ":");
+		if (n && dirs[0] == '/') {
+			snprintf(buf, sizeof buf, "%.*s/keymapd/keymapd.conf", (int)n, dirs);
+			if (!access(buf, R_OK))
+				return buf;
+		}
+		dirs += n + (dirs[n] == ':');
+	}
+	fprintf(stderr, "keymapd: no config found; create ~/.config/keymapd/keymapd.conf or pass -c PATH\n");
+	exit(2);
 }
 
 static void get_keys(int fd, unsigned char *bits, size_t len)
@@ -358,8 +572,8 @@ static void sock_setup(const char *path)
 static void set_app(const char *app)
 {
 	cur = 0;
-	for (size_t i = 1; i < NKEYMAPS; i++)
-		for (const char *const *a = keymaps[i].apps; a && *a; a++)
+	for (size_t i = 1; i < nkeymaps; i++)
+		for (char *const *a = keymaps[i].apps; *a; a++)
 			if (!strcmp(*a, app)) {
 				cur = i;
 				return;
@@ -410,24 +624,39 @@ int main(int argc, char **argv)
 {
 	const char *sock = "/run/keymapd/keymapd.sock";
 	const char *name = "keymapd virtual keyboard";
+	const char *config = NULL;
 	long uid = -1;
-	int opt;
+	int opt, check = 0;
 
-	while ((opt = getopt(argc, argv, "s:u:n:")) != -1) {
+	while ((opt = getopt(argc, argv, "c:s:u:n:t")) != -1) {
 		switch (opt) {
+		case 'c': config = optarg; break;
 		case 's': sock = optarg; break;
 		case 'u': uid = strtol(optarg, NULL, 10); break;
 		case 'n': name = optarg; break;
+		case 't': check = 1; break;
 		default: goto usage;
 		}
 	}
-	if (optind == argc || uid < 0 || argc - optind > MAXDEV) {
+	if (!check && uid < 0) {
 usage:
-		fprintf(stderr, "usage: keymapd -u UID [-s SOCKET] [-n NAME] DEVICE...\n");
+		fprintf(stderr, "usage: keymapd -u UID [-c CONFIG] [-s SOCKET] [-n NAME] [DEVICE...]\n"
+		                "       keymapd -t [-c CONFIG]     check the config and exit\n");
 		return 2;
 	}
+	if (!config)
+		config = find_config();
+	load_config(config);
 	for (int i = optind; i < argc; i++)
-		devs[ndevs++] = (struct dev){ .path = argv[i], .fd = -1 };
+		add_device(argv[i]);
+	if (check) {
+		printf("%s: ok: %d device(s), %zu keymap(s)\n", config, ndevs, nkeymaps);
+		return 0;
+	}
+	if (!ndevs) {
+		fprintf(stderr, "keymapd: no devices; add device = /dev/input/by-id/... to %s\n", config);
+		return 2;
+	}
 
 	struct sigaction sa = { .sa_handler = on_signal };
 	sigaction(SIGINT, &sa, NULL);

@@ -1,14 +1,23 @@
 [Unit]
 Description=keymapd key remapper (per-app keymaps)
+# Starts at boot. If it ever locks up your keyboard: at the GRUB menu press e,
+# add  systemd.mask=keymapd.service  to the end of the linux line, then Ctrl+X.
+# That boots once without it.
 
 [Service]
-# -u: the only non-root UID allowed to switch keymaps over the socket.
-ExecStart=/usr/local/bin/keymapd -u 1000 \
-    /dev/input/by-id/usb-RealTek_MCHOSE_L7_Ultra+_0123456789-if01-event-kbd \
-    /dev/input/by-id/usb-Telink_Wireless_Gaming_Keyboard-event-kbd
+# -u 1000: the only non-root UID (you) allowed to switch keymaps over the socket.
+# A root-owned copy made by install.sh (not a link into your home: the
+# service can't see /home, and you must not be able to swap the program).
+ExecStart=/usr/local/libexec/keymapd -u 1000 -c /etc/keymapd/keymapd.conf
+# Your ~/.config/keymapd, read-only, appears as /etc/keymapd inside the service.
+# Nothing else in your home directory is visible (ProtectHome=yes).
+ConfigurationDirectory=keymapd
+BindReadOnlyPaths=-/home/viole/.config/keymapd:/etc/keymapd
 # Exits 0 on the emergency combo and stays stopped; restarts if it crashes.
+# Exit status 2 (bad config) also stays stopped: see `journalctl -u keymapd`.
 Restart=on-failure
 RestartSec=2
+RestartPreventExitStatus=2
 
 # Throwaway unprivileged user that can reach only input devices and uinput.
 DynamicUser=yes
