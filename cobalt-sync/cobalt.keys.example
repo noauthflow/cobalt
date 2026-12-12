@@ -1,0 +1,17 @@
+# ~/.config/cobalt.keys — keyboard shortcuts, written by `cobalt push`
+
+# browser commands (Helium only): command = key[, key...]
+# list only changes from Helium's defaults; -key removes a default binding
+back          = Ctrl+[
+forward       = Ctrl+]
+new-tab       = Alt+T
+close-tab     = Alt+W
+restore-tab   = Alt+Shift+T
+focus-toolbar = -Alt+Shift+T
+
+# extension shortcuts (every chromium browser): [name, unpacked folder, or ID]
+[1Password – Password Manager]
+_execute_action = Ctrl+Shift+X
+
+[stellite]
+pin-tab = Ctrl+Shift+P

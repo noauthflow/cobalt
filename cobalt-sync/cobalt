@@ -810,6 +810,20 @@ def cmd_pull(args):
         summary += f" ({kept} kept from config)"
     print(f"{paint('wrote', 'green')} {tilde(out)}  {paint(summary, 'dim')}")
 
+    if args.out and not args.keys_out:
+        args.no_keys = True  # previewing: don't touch the real shortcuts file either
+    if profile_kind(p) == "chromium" and not args.no_keys:
+        out = args.keys_out or args.keys
+        key_lines, key_kept = pull_keys(p, args.keys)
+        os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
+        with open(out, "w", encoding="utf-8") as f:
+            f.write("\n".join(key_lines).rstrip("\n") + "\n")
+        n = sum(1 for l in key_lines if l and not l.startswith(("#", "[")))
+        summary = f"{n} shortcuts"
+        if key_kept:
+            summary += f" ({key_kept} section{'s' if key_kept != 1 else ''} kept from file)"
+        print(f"{paint('wrote', 'green')} {tilde(out)}  {paint(summary, 'dim')}")
+
 def sync_enabled(profile):
     try:
         with open(os.path.join(profile, "Preferences"), encoding="utf-8") as f:
@@ -846,6 +860,16 @@ def cmd_push(args):
             created, renamed, removed = push_bookmarks_ff(p, tree, args.dry)
             written.append("places.sqlite")
 
+        key_rows, key_notes, key_skip = [], [], None
+        if kind == "chromium" and os.path.exists(args.keys):
+            running = browser_running(root)
+            if running and not args.force:
+                key_skip = f"skipped: {name} is running (quit it, or --force)"
+            else:
+                key_rows, key_notes = push_keys(p, args.keys, args.dry)
+                if key_rows and not args.dry:
+                    written.append("Preferences")
+
         changed = [(op, kw, url) for op, kw, url in actions if op != "="]
         if engines:
             same = len(actions) - len(changed)
@@ -864,7 +888,14 @@ def cmd_push(args):
         print_changes(bar)
         if removed and sync_enabled(p):
             print(f"  {paint('! bookmark sync is on; removed items may come back', 'yellow')}")
-        if not args.dry and (bar or (engines and changed)):
+        if key_skip:
+            print(f"  {'keys':9}{paint(key_skip, 'yellow')}")
+        elif kind == "chromium" and os.path.exists(args.keys):
+            print(f"  {'keys':9}{paint(f'{len(key_rows)} changed' if key_rows else 'no changes', 'dim')}")
+            print_changes(key_rows)
+            for note in key_notes:
+                print(f"    {paint(note, 'dim')}")
+        if not args.dry and (bar or (engines and changed) or key_rows):
             print(f"  {paint('wrote', 'green')} {', '.join(written)}")
     dry_footer(args.dry)
 
@@ -943,17 +974,7 @@ def cmd_seed(args):
         if profile_kind(p) != "chromium":
             print(f"  {paint('skipped: not a chromium profile', 'dim')}")
             continue
-        path = os.path.join(p, "Preferences")
-        try:
-            with open(path, encoding="utf-8") as f:
-                raw = f.read()
-            prefs = json.loads(raw)
-        except OSError as e:
-            die(f"can't read {path}: {e}")
-        except ValueError as e:
-            die(f"{path} is not valid JSON: {e}")
-        if not isinstance(prefs, dict):
-            die(f"{path} is not a JSON object")
+        path, raw, prefs = load_prefs(p)
 
         browser = prefs.get("browser")
         if not isinstance(browser, dict):
@@ -980,17 +1001,7 @@ def cmd_seed(args):
         if isinstance(acc, dict):
             acc["user_color"] = signed
 
-        indent = 2 if "\n" in raw.rstrip("\n") else None  # match the file's existing style
-        tmp = path + ".cobalt-tmp"
-        try:
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(prefs, f, indent=indent, ensure_ascii=False,
-                          separators=None if indent else (",", ":"))
-            os.replace(tmp, path)
-        except OSError as e:
-            if os.path.exists(tmp):
-                os.unlink(tmp)
-            die(f"can't write {path}: {e}")
+        write_prefs(path, raw, prefs)
         print(f"  {paint('wrote', 'green')} Preferences")
     dry_footer(args.dry)
 
@@ -1040,6 +1051,423 @@ def cmd_avatar(args):
             shutil.copy2(img, dst)
     verb = "would replace" if args.dry else "replaced"
     print(f"{paint(verb, 'green')} {len(targets)} avatars in {paint(tilde(av), 'dim')}")
+
+# ── keys: keyboard shortcuts (Preferences) ──────────────────────────────────
+#
+# ~/.config/cobalt.keys. lines before any [header] are the browser's own
+# commands, which only Helium lets you rebind (helium.browser.custom_accelerators,
+# keyed by Chromium IDC_ command id, holding only changes from the defaults).
+# [Extension name] sections are extension shortcuts (extensions.commands, a map
+# "<platform>:<key>" -> {command_name, extension, global}), which every chromium
+# browser has. extensions.commands carries no MAC, unlike extensions.settings,
+# so it's the only thing written: editing extensions.settings.<id> would trip
+# Chrome's tamper check and reset the extension.
+
+DEFAULT_KEYS = os.environ.get("COBALT_KEYS", os.path.expanduser("~/.config/cobalt.keys"))
+
+# IDC_ ids from chrome/app/chrome_command_ids.h (stable across releases);
+# unknown ids round-trip as plain numbers.
+BROWSER_COMMANDS = {
+    "back": 33000, "forward": 33001, "reload": 33002, "home": 33003, "stop": 33006,
+    "reload-bypassing-cache": 33007, "reload-clearing-cache": 33009,
+    "new-window": 34000, "new-incognito-window": 34001, "close-window": 34012,
+    "new-tab": 34014, "close-tab": 34015, "select-next-tab": 34016,
+    "select-previous-tab": 34017, "select-tab-1": 34018, "select-tab-2": 34019,
+    "select-tab-3": 34020, "select-tab-4": 34021, "select-tab-5": 34022,
+    "select-tab-6": 34023, "select-tab-7": 34024, "select-tab-8": 34025,
+    "select-last-tab": 34026, "duplicate-tab": 34027, "restore-tab": 34028,
+    "fullscreen": 34030, "exit": 34031, "move-tab-next": 34032,
+    "move-tab-previous": 34033, "minimize-window": 34046, "maximize-window": 34047,
+    "move-tab-to-new-window": 34056, "new-split-tab": 34057,
+    "toggle-vertical-tabs": 34058, "toggle-vertical-tabs-collapse": 34061,
+    "cycle-to-next-tab": 34062, "cycle-to-prev-tab": 34063,
+    "add-new-tab-to-group": 34100, "create-new-tab-group": 34101,
+    "focus-next-tab-group": 34102, "focus-prev-tab-group": 34103,
+    "close-tab-group": 34104,
+    "bookmark-this-tab": 35000, "bookmark-all-tabs": 35001, "view-source": 35002,
+    "print": 35003, "save-page": 35004, "basic-print": 35007,
+    "show-translate": 35009, "mute-site": 35012, "pin-tab": 35013,
+    "group-tab": 35014, "qrcode-generator": 35021, "close-tabs-to-right": 35022,
+    "close-other-tabs": 35023, "new-tab-to-right": 35024,
+    "show-password-manager": 35041, "cut": 36000, "copy": 36001, "paste": 36003,
+    "find": 37000, "find-next": 37001, "find-previous": 37002,
+    "close-find-or-stop": 37003,
+    "zoom-plus": 38001, "zoom-normal": 38002, "zoom-minus": 38003,
+    "focus-toolbar": 39000, "focus-location": 39001, "focus-search": 39002,
+    "focus-menu-bar": 39003, "focus-next-pane": 39004,
+    "focus-previous-pane": 39005, "focus-bookmarks": 39006,
+    "focus-inactive-popup": 39007, "focus-web-contents-pane": 39009,
+    "open-file": 40000, "dev-tools": 40004, "dev-tools-console": 40005,
+    "task-manager": 40006, "dev-tools-devices": 40007, "feedback": 40008,
+    "show-bookmark-bar": 40009, "show-history": 40010,
+    "show-bookmark-manager": 40011, "show-downloads": 40012,
+    "clear-browsing-data": 40013, "options": 40015, "help": 40019,
+    "show-app-menu": 40021, "manage-extensions": 40022,
+    "dev-tools-inspect": 40023, "show-avatar-menu": 40134,
+    "dev-tools-toggle": 40237, "take-screenshot": 40248, "paste-and-go": 40256,
+    "caret-browsing-toggle": 40260, "show-reading-mode": 40273,
+    "show-bookmark-side-panel": 40274, "open-recent-tab": 40278,
+}
+BROWSER_COMMAND_NAMES = {v: k for k, v in BROWSER_COMMANDS.items()}
+
+# friendly key name <-> DOM code (what Helium stores: "Control+BracketLeft")
+_PUNCT_CODES = {"[": "BracketLeft", "]": "BracketRight", ",": "Comma", ".": "Period",
+                "/": "Slash", ";": "Semicolon", "'": "Quote", "`": "Backquote",
+                "-": "Minus", "=": "Equal", "\\": "Backslash"}
+_PUNCT_KEYS = {v: k for k, v in _PUNCT_CODES.items()}
+# extension commands only take these names for punctuation
+_EXT_PUNCT = {",": "Comma", ".": "Period"}
+_MODS = {"ctrl": "Ctrl", "control": "Ctrl", "alt": "Alt", "option": "Alt",
+         "shift": "Shift", "meta": "Meta", "super": "Meta", "cmd": "Command",
+         "command": "Command", "macctrl": "MacCtrl"}
+
+def split_key(text):
+    """'Ctrl+Shift+[' -> (['Ctrl', 'Shift'], '['). raises ValueError."""
+    t = text.strip()
+    if not t:
+        raise ValueError("empty key")
+    # the key itself may be '+'
+    parts = t[:-2].split("+") + ["+"] if t.endswith("++") else t.split("+")
+    *mods, key = [p.strip() for p in parts]
+    if not key:
+        raise ValueError(f"no key in '{text}'")
+    out = []
+    for m in mods:
+        mm = _MODS.get(m.lower())
+        if not mm:
+            raise ValueError(f"unknown modifier '{m}' in '{text}'")
+        if mm not in out:
+            out.append(mm)
+    return out, key
+
+def helium_key(text):
+    """friendly -> Helium's stored form: Control/Alt/Shift/Meta + DOM code."""
+    mods, key = split_key(text)
+    order = ["Ctrl", "Alt", "Shift", "Meta", "Command"]
+    names = {"Ctrl": "Control", "Command": "Meta", "MacCtrl": "Control"}
+    mods = sorted(mods, key=lambda m: order.index(m) if m in order else 9)
+    if len(key) == 1 and key.isalpha():
+        code = "Key" + key.upper()
+    elif len(key) == 1 and key.isdigit():
+        code = "Digit" + key
+    else:
+        code = _PUNCT_CODES.get(key, key)
+    seen = []
+    for m in mods:
+        n = names.get(m, m)
+        if n not in seen:
+            seen.append(n)
+    return "+".join(seen + [code])
+
+def friendly_helium_key(stored):
+    *mods, code = stored.split("+")
+    mods = ["Ctrl" if m == "Control" else m for m in mods]
+    if re.fullmatch(r"Key[A-Z]", code):
+        code = code[3:]
+    elif re.fullmatch(r"Digit[0-9]", code):
+        code = code[5:]
+    else:
+        code = _PUNCT_KEYS.get(code, code)
+    return "+".join(mods + [code])
+
+def ext_key(text):
+    """friendly -> the extension command form ("Ctrl+Shift+P", "Alt+Comma")."""
+    mods, key = split_key(text)
+    if "Meta" in mods:
+        raise ValueError(f"extension shortcuts can't use Meta/Super: '{text}'")
+    order = ["Alt", "Ctrl", "Command", "MacCtrl", "Shift"]
+    mods = sorted(mods, key=order.index)
+    if len(key) == 1 and key.isalnum():
+        key = key.upper()
+    else:
+        key = _EXT_PUNCT.get(key, key)
+    return "+".join(mods + [key])
+
+def friendly_ext_key(stored):
+    *mods, key = stored.split("+")
+    return "+".join(mods + [{v: k for k, v in _EXT_PUNCT.items()}.get(key, key)])
+
+def keys_platform():
+    return {"darwin": "mac", "win32": "windows"}.get(sys.platform, "linux")
+
+def parse_keys(path):
+    """-> (browser, extensions). browser: {command: (added[], removed[])},
+    friendly keys; extensions: {heading: {command: (key, global)}}, in order."""
+    browser, exts, section = {}, {}, None
+    with open(path, encoding="utf-8") as f:
+        for n, raw in enumerate(f, 1):
+            line = raw.split(" #", 1)[0].strip() if " #" in raw else raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            where = f"{tilde(path)}:{n}"
+            if line.startswith("[") and line.endswith("]"):
+                section = line[1:-1].strip()
+                if not section:
+                    die(f"{where}: empty extension name")
+                exts.setdefault(section, {})
+                continue
+            if "=" not in line:
+                die(f"{where}: expected `command = key`: {line}")
+            cmd, val = (s.strip() for s in line.split("=", 1))
+            if not cmd or not val:
+                die(f"{where}: expected `command = key`: {line}")
+            if section is None:
+                if not (cmd in BROWSER_COMMANDS or cmd.isdigit()):
+                    import difflib
+                    close = difflib.get_close_matches(cmd, BROWSER_COMMANDS, 1, 0.6)
+                    die(f"{where}: unknown browser command '{cmd}'"
+                        + (f"; did you mean {close[0]}?" if close else
+                           " (or give the IDC_ number)"))
+                added, removed = [], []
+                for item in (s.strip() for s in val.split(",")):
+                    if not item:
+                        continue
+                    try:
+                        if item.startswith("-") and len(item) > 1:
+                            removed.append(helium_key(item[1:]))
+                        else:
+                            added.append(helium_key(item))
+                    except ValueError as e:
+                        die(f"{where}: {e}")
+                browser[cmd] = (added, removed)
+            else:
+                is_global = False
+                m = re.fullmatch(r"(.*?)\s+global", val)
+                if m:
+                    val, is_global = m.group(1), True
+                try:
+                    exts[section][cmd] = (ext_key(val), is_global)
+                except ValueError as e:
+                    die(f"{where}: {e}")
+    return browser, exts
+
+def ext_manifest(profile, eid, entry):
+    m = entry.get("manifest")
+    base = entry.get("path", "")
+    if base and not os.path.isabs(base):
+        base = os.path.join(profile, "Extensions", base)
+    if not isinstance(m, dict) and base:
+        try:
+            with open(os.path.join(base, "manifest.json"), encoding="utf-8") as f:
+                m = json.loads(strip_jsonc(f.read()))
+        except (OSError, ValueError):
+            m = None
+    return (m if isinstance(m, dict) else {}), base
+
+def ext_name(manifest, base):
+    name = manifest.get("name") or ""
+    msg = re.fullmatch(r"__MSG_(\w+)__", name)
+    if msg and base:
+        for loc in (manifest.get("default_locale"), "en", "en_US"):
+            try:
+                with open(os.path.join(base, "_locales", loc or "", "messages.json"),
+                          encoding="utf-8") as f:
+                    msgs = {k.lower(): v for k, v in json.loads(strip_jsonc(f.read())).items()}
+                name = msgs[msg.group(1).lower()]["message"]
+                break
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+    return name
+
+def installed_exts(profile, prefs):
+    """{id: {name, folder, commands}} for extensions the profile has."""
+    out = {}
+    for eid, entry in prefs.get("extensions", {}).get("settings", {}).items():
+        if not isinstance(entry, dict) or not entry.get("path"):
+            continue
+        manifest, base = ext_manifest(profile, eid, entry)
+        cmds = set((manifest.get("commands") or {}).keys())
+        cmds |= {"_execute_action", "_execute_browser_action", "_execute_page_action"}
+        folder = os.path.basename(entry["path"].rstrip("/")) if entry.get("location") == 4 else ""
+        out[eid] = {"name": ext_name(manifest, base), "folder": folder, "commands": cmds}
+    return out
+
+def match_ext(heading, exts):
+    low = heading.lower()
+    for test in (lambda i, e: i == heading,
+                 lambda i, e: e["name"].lower() == low,
+                 lambda i, e: e["folder"].lower() == low):
+        hits = [i for i, e in exts.items() if test(i, e)]
+        if len(hits) == 1:
+            return hits[0]
+        if len(hits) > 1:
+            return hits  # ambiguous
+    return None
+
+def ext_heading(eid, exts):
+    name = exts.get(eid, {}).get("name")
+    if name and match_ext(name, exts) == eid and "]" not in name:
+        return name
+    return eid
+
+def load_prefs(profile):
+    path = os.path.join(profile, "Preferences")
+    try:
+        with open(path, encoding="utf-8") as f:
+            raw = f.read()
+        prefs = json.loads(raw)
+    except OSError as e:
+        die(f"can't read {path}: {e}")
+    except ValueError as e:
+        die(f"{path} is not valid JSON: {e}")
+    if not isinstance(prefs, dict):
+        die(f"{path} is not a JSON object")
+    return path, raw, prefs
+
+def write_prefs(path, raw, prefs):
+    indent = 2 if "\n" in raw.rstrip("\n") else None  # match the file's existing style
+    tmp = path + ".cobalt-tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(prefs, f, indent=indent, ensure_ascii=False,
+                      separators=None if indent else (",", ":"))
+        os.replace(tmp, path)
+    except OSError as e:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        die(f"can't write {path}: {e}")
+
+def is_helium(prefs):
+    return isinstance(prefs.get("helium"), dict)
+
+def push_keys(profile, keys_path, dry):
+    """-> (rows, notes, write) ; rows are print_changes rows."""
+    browser_cfg, ext_cfg = parse_keys(keys_path)
+    path, raw, prefs = load_prefs(profile)
+    rows, notes = [], []
+    plat = keys_platform() + ":"
+
+    # browser commands (Helium)
+    if is_helium(prefs):
+        hb = prefs["helium"].setdefault("browser", {})
+        if not isinstance(hb, dict):
+            hb = prefs["helium"]["browser"] = {}
+        old = hb.get("custom_accelerators") or {}
+        new = {}
+        for cmd, (added, removed) in browser_cfg.items():
+            v = {}
+            if added:
+                v["added"] = added
+            if removed:
+                v["removed"] = removed
+            if v:
+                new[str(BROWSER_COMMANDS.get(cmd, cmd))] = v
+        def show(v):
+            return ", ".join([friendly_helium_key(k) for k in v.get("added", [])] +
+                             ["-" + friendly_helium_key(k) for k in v.get("removed", [])])
+        for cid in sorted(set(old) | set(new), key=lambda s: int(s) if s.isdigit() else 0):
+            label = BROWSER_COMMAND_NAMES.get(int(cid), cid) if cid.isdigit() else cid
+            if cid not in old:
+                rows.append(("+", label, show(new[cid])))
+            elif cid not in new:
+                rows.append(("-", label, show(old[cid])))
+            elif old[cid] != new[cid]:
+                rows.append(("~", label, f"{show(old[cid])} → {show(new[cid])}"))
+        hb["custom_accelerators"] = new
+    elif browser_cfg:
+        notes.append("browser commands skipped: only Helium can rebind them")
+
+    # extension commands
+    exts = installed_exts(profile, prefs)
+    ext = prefs.setdefault("extensions", {})
+    old = ext.get("commands") or {}
+    new = {k: v for k, v in old.items() if not k.startswith(plat)}
+    for heading, cmds in ext_cfg.items():
+        eid = match_ext(heading, exts)
+        if isinstance(eid, list):
+            die(f"[{heading}] matches several extensions ({', '.join(eid)}); use the ID")
+        if eid is None:
+            notes.append(f"[{heading}] not installed here, skipped")
+            continue
+        for cmd, (key, glob) in cmds.items():
+            if cmd not in exts[eid]["commands"]:
+                notes.append(f"[{heading}] has no command '{cmd}'")
+            k = plat + key
+            if k in new:
+                other = new[k]
+                die(f"{friendly_ext_key(key)} is bound twice "
+                    f"({ext_heading(other['extension'], exts)}: {other['command_name']} "
+                    f"and {heading}: {cmd})")
+            new[k] = {"command_name": cmd, "extension": eid, "global": glob}
+    def label(v):
+        return f"{ext_heading(v.get('extension', '?'), exts)}: {v.get('command_name', '?')}"
+    old_by = {(v.get("extension"), v.get("command_name")): (k, v) for k, v in old.items()
+              if k.startswith(plat) and isinstance(v, dict)}
+    new_by = {(v["extension"], v["command_name"]): (k, v) for k, v in new.items()
+              if k.startswith(plat)}
+    for ident in list(old_by) + [i for i in new_by if i not in old_by]:
+        o, n = old_by.get(ident), new_by.get(ident)
+        if o and not n:
+            rows.append(("-", label(o[1]), friendly_ext_key(o[0][len(plat):])))
+        elif n and not o:
+            rows.append(("+", label(n[1]), friendly_ext_key(n[0][len(plat):])))
+        elif o != n:
+            rows.append(("~", label(n[1]), f"{friendly_ext_key(o[0][len(plat):])} → "
+                                           f"{friendly_ext_key(n[0][len(plat):])}"))
+    ext["commands"] = new
+
+    if rows and not dry:
+        backup(path, dry)
+        write_prefs(path, raw, prefs)
+    return rows, notes
+
+def pull_keys(profile, keys_path):
+    """-> lines for cobalt.keys, and how many sections were kept from the old file."""
+    _, _, prefs = load_prefs(profile)
+    old_browser, old_exts = (parse_keys(keys_path) if os.path.exists(keys_path) else ({}, {}))
+    exts = installed_exts(profile, prefs)
+    plat = keys_platform() + ":"
+
+    lines = [
+        "# cobalt keys — generated by `cobalt pull`",
+        "#   command = key[, key...]     browser command (Helium only); -key removes a default",
+        "#   [Extension name]            extension shortcuts below it: command = key [global]",
+        "#   keys: Ctrl Alt Shift Meta(Helium only) + a letter, digit, [ ] , . / ; ' ` - = F1..",
+        "",
+    ]
+    kept = 0
+    if is_helium(prefs):
+        acc = prefs["helium"].get("browser", {}).get("custom_accelerators") or {}
+        browser = []
+        for cid in sorted(acc, key=lambda s: int(s) if s.isdigit() else 0):
+            v = acc[cid] if isinstance(acc[cid], dict) else {}
+            name = BROWSER_COMMAND_NAMES.get(int(cid), cid) if cid.isdigit() else cid
+            keys = [friendly_helium_key(k) for k in v.get("added", [])]
+            keys += ["-" + friendly_helium_key(k) for k in v.get("removed", [])]
+            if keys:
+                browser.append((name, ", ".join(keys)))
+    else:
+        browser = []
+        for cmd, (added, removed) in old_browser.items():
+            keys = ([friendly_helium_key(k) for k in added] +
+                    ["-" + friendly_helium_key(k) for k in removed])
+            browser.append((cmd, ", ".join(keys)))
+        kept += bool(browser)
+    if browser:
+        w = max(len(c) for c, _ in browser)
+        lines += [f"{c.ljust(w)} = {k}" for c, k in browser] + [""]
+
+    sections = {}
+    for k, v in (prefs.get("extensions", {}).get("commands") or {}).items():
+        if not k.startswith(plat) or not isinstance(v, dict) or v.get("extension") not in exts:
+            continue
+        sections.setdefault(v["extension"], []).append(
+            (v.get("command_name", "?"), friendly_ext_key(k[len(plat):]), v.get("global")))
+    for eid, cmds in sections.items():
+        lines.append(f"[{ext_heading(eid, exts)}]")
+        w = max(len(c) for c, _, _ in cmds)
+        lines += [f"{c.ljust(w)} = {k}{' global' if g else ''}" for c, k, g in cmds]
+        lines.append("")
+    # extensions this browser doesn't have keep their section
+    for heading, cmds in old_exts.items():
+        if match_ext(heading, exts) is None and cmds:
+            lines.append(f"[{heading}]")
+            w = max(len(c) for c in cmds)
+            lines += [f"{c.ljust(w)} = {friendly_ext_key(k)}{' global' if g else ''}"
+                      for c, (k, g) in cmds.items()]
+            lines.append("")
+            kept += 1
+    return lines, kept
 
 # ── policy: extension allowlist + network lock (managed browser policy) ──────
 #
@@ -1871,7 +2299,7 @@ def _policy_default_browsers():
     return (env or {}).get("BROWSERS", "chrome").replace(",", " ").split()
 
 def help_pages():
-    conf, pol = tilde(DEFAULT_CONFIG), tilde(DEFAULT_POLICY_CONFIG)
+    conf, pol, keys = tilde(DEFAULT_CONFIG), tilde(DEFAULT_POLICY_CONFIG), tilde(DEFAULT_KEYS)
     linux_ok = [b for b, (_, d) in POLICY_TARGETS.items() if d or host_os() != "linux"]
     target_opts = [
         ("--profile NAME", "only this profile (e.g. Default, or part of its name)"),
@@ -1885,8 +2313,8 @@ def help_pages():
             "sections": [
                 ("commands", [
                     ("ls", "list the browsers and profiles cobalt can see"),
-                    ("push [browser]", f"make a browser's bookmarks bar and search engines match {conf}"),
-                    ("pull [browser]", f"save a browser's bookmarks bar and search engines into {conf}"),
+                    ("push [browser]", f"make a browser's bookmarks bar, search engines and shortcuts match the files"),
+                    ("pull [browser]", f"save a browser's bookmarks bar, search engines and shortcuts into the files"),
                     ("seed [browser] [color]", "set the theme accent color"),
                     ("avatar <png> [browser]", "replace the profile picture"),
                     ("policy <action>", "control which extensions a browser accepts, and lock its network settings"),
@@ -1900,6 +2328,7 @@ def help_pages():
                 ]),
                 ("files", [
                     (conf, _file_state(DEFAULT_CONFIG) + paint("  bookmarks + engines  ($COBALT_CONFIG)", "dim")),
+                    (keys, _file_state(DEFAULT_KEYS) + paint("  keyboard shortcuts  ($COBALT_KEYS)", "dim")),
                     (pol, _file_state(DEFAULT_POLICY_CONFIG) + paint("  extension policy  ($COBALT_POLICY)", "dim")),
                 ]),
             ],
@@ -1921,10 +2350,16 @@ def help_pages():
                      "added, renamed ones updated, and anything on the bar that isn't in the "
                      "file is removed. search engines from the file are added or updated. "
                      "the old files are kept as *.cobalt-bak. quit the browser first."),
+                ("", f"if {keys} exists, the shortcuts become exactly the file too: extension "
+                     "shortcuts in any chromium browser, and the browser's own commands in "
+                     "Helium. extensions the browser doesn't have are skipped. shortcuts are "
+                     "skipped while the browser runs, since it would overwrite them."),
                 ("options", target_opts + [
                     ("--dry", "show what would change, write nothing"),
                     ("--prune", "also delete search engines cobalt added earlier that are no longer in the file"),
+                    ("--force", "write shortcuts even though the browser is running"),
                     ("--config FILE", f"use this file instead of {conf}"),
+                    ("--keys FILE", f"use this file instead of {keys}"),
                 ]),
                 ("examples", [
                     ("cobalt push --dry", "preview, chrome"),
@@ -1941,11 +2376,17 @@ def help_pages():
                 ("", "overwrites the file with what the browser has. engines that are in the "
                      "file but not in the browser are kept. use -o to write somewhere else "
                      "and compare first."),
+                ("", f"chromium browsers also overwrite {keys}. sections for extensions the "
+                     "browser doesn't have are kept, and so are the browser commands when "
+                     "pulling from anything but Helium."),
                 ("options", [target_opts[0],
                              ("--all", "with several profiles, read the first one"),
                              target_opts[2],
                              ("-o, --out FILE", "write here instead"),
-                             ("--config FILE", f"use this file instead of {conf}")]),
+                             ("--keys-out FILE", "write shortcuts here instead"),
+                             ("--no-keys", "leave the shortcuts file alone"),
+                             ("--config FILE", f"use this file instead of {conf}"),
+                             ("--keys FILE", f"use this file instead of {keys}")]),
                 ("examples", [
                     ("cobalt pull -o /tmp/bar.conf", "look before you overwrite"),
                     ("cobalt pull", "chrome into the config"),
@@ -2136,12 +2577,17 @@ def main(argv=None):
     target_args(p)
     p.add_argument("--prune", action="store_true")
     p.add_argument("--dry", action="store_true")
+    p.add_argument("--force", action="store_true")
     p.add_argument("--config", default=argparse.SUPPRESS, metavar="FILE")
+    p.add_argument("--keys", default=DEFAULT_KEYS, metavar="FILE")
 
     p = parsers["pull"] = subcommand(sub, "pull")
     target_args(p)
     p.add_argument("-o", "--out", metavar="FILE")
     p.add_argument("--config", default=argparse.SUPPRESS, metavar="FILE")
+    p.add_argument("--keys", default=DEFAULT_KEYS, metavar="FILE")
+    p.add_argument("--keys-out", metavar="FILE")
+    p.add_argument("--no-keys", action="store_true")
 
     p = parsers["seed"] = subcommand(sub, "seed")
     p.add_argument("browser", nargs="?", default="chrome")

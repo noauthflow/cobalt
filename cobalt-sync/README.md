@@ -2,7 +2,7 @@
 
 Co-Al-Ni — the classic cobalt magnet alloy. sync is magnetic alignment: one plain text config, one field, every browser snapped into line.
 
-`cobalt` drives the bookmarks-bar structure and omnibox keyword engines of any chromium-family or firefox-family browser. no extension, no daemon, no sync service. the config file is the source of truth; `push` writes the browser's native databases directly.
+`cobalt` drives the bookmarks-bar structure, omnibox keyword engines and keyboard shortcuts of any chromium-family or firefox-family browser. no extension, no daemon, no sync service. the config file is the source of truth; `push` writes the browser's native databases directly.
 
 ## install
 
@@ -14,8 +14,8 @@ needs python 3.8+ (stdlib only, nothing to build). no special macOS permissions 
 ## commands
 
     cobalt ls                       list browsers and profiles
-    cobalt push [browser]           write cobalt.conf into a browser
-    cobalt pull [browser]           write a browser's bar and engines into cobalt.conf
+    cobalt push [browser]           write cobalt.conf (and cobalt.keys) into a browser
+    cobalt pull [browser]           write a browser's bar and engines into cobalt.conf, shortcuts into cobalt.keys
     cobalt seed [browser] [color]   set the theme accent color
     cobalt avatar <png> [browser]   replace the profile avatar
     cobalt policy <action>          extension allowlist and network lock
@@ -43,6 +43,32 @@ blank lines and `#` comments are ignored. top level = directly on the bookmarks 
 nesting: a line belongs to the nearest `[Folder]` above it whose indentation is strictly smaller. any width works (spaces or tabs, consistent width recommended); `pull` emits 2 spaces per level.
 
 see `cobalt.conf.example` for a working starting point.
+
+## keys (~/.config/cobalt.keys)
+
+keyboard shortcuts. `push` makes them exactly the file when it exists; `pull`
+(chromium browsers) rewrites it. see `cobalt.keys.example`.
+
+    command = key[, key...]     browser command, before any [header]. Helium only
+    command = -key              remove one of Helium's default bindings
+    [Extension]                 extension shortcuts below it: command = key [global]
+
+- **browser commands** go to `helium.browser.custom_accelerators` in
+  `Preferences`, keyed by Chromium's `IDC_` id (`close-tab` = 34015; an unknown
+  id round-trips as its number). Helium stores only changes from its defaults,
+  as `added`/`removed` lists. Chrome has no equivalent, so they're skipped there.
+- **extension shortcuts** go to `extensions.commands`
+  (`"linux:Ctrl+Shift+P": {command_name, extension, global}`), in any chromium
+  browser. that pref carries no MAC, unlike `extensions.settings`, so nothing
+  else is touched. a `[header]` matches the extension's name, an unpacked
+  extension's folder, or its ID, so one section works across browsers even
+  where IDs differ. extensions a browser doesn't have are skipped on push and
+  their sections kept on pull; when pulling from anything but Helium, the browser
+  commands in the file are kept.
+- keys: `Ctrl`, `Alt`, `Shift` (and `Meta` in Helium) + a letter, digit, one of ``[ ] , . / ; ' \ ` - =``, or a name like `F5`, `Home`, `Up`. extension
+  shortcuts only take `,` and `.` as punctuation.
+- Preferences is rewritten on browser exit, so shortcuts are skipped while the
+  browser runs (`--force` writes anyway). backup in `Preferences.cobalt-bak`.
 
 ## policy (~/.config/cobalt.policy)
 
